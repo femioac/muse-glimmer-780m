@@ -519,8 +519,12 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
 
 void Model::prefill_multimodal(const std::vector<uint32_t> &ids,
                                const std::vector<ImageSpan> &images) {
+  if (isMuse_) {
+    muse_prefill(ids, &images);
+    return;
+  }
   if (!isQwen4_)
-    throw sq::Error("multimodal prefill is currently supported on Qwen4 only");
+    throw sq::Error("multimodal prefill is currently supported on Qwen4 and Muse only");
   qwen4_prefill(ids, &images);
 }
 

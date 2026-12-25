@@ -116,6 +116,11 @@ struct VitGemmPush {
   uint32_t K, rows, T;
 };
 
+struct VitGemmQPush {
+  uint64_t w, s, x, y, bias, residual;
+  uint32_t K, rows, T;
+};
+
 struct VitLnPush {
   uint64_t x, w, b, y;
   uint32_t D;
@@ -123,7 +128,7 @@ struct VitLnPush {
 };
 
 struct VitQkvRopePush {
-  uint64_t qkv, posXY, q, k, v;
+  uint64_t qkv, posXY, q, k, v, vIn;
   uint32_t nHeads, dHead, D;
   float theta;
 };
@@ -139,13 +144,18 @@ struct VitGeluPush {
   uint32_t D, padD, T;
 };
 
+struct VitShufflePush {
+  uint64_t src, gather, dst;
+  uint32_t D, nUnits;
+};
+
 } // namespace
 
 VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
                          const std::filesystem::path &spvDir, bool verbose)
     : gpu_(gpu), verbose_(verbose) {
-  auto mk = [&](const char *name, uint32_t pushBytes) {
-    return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes);
+  auto mk = [&](const char *name, uint32_t pushBytes, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes, std::move(spec));
   };
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   pipe_["gemm"] = mk(hasCoop ? "vit_gemm_f16" : "vit_gemm_f16_rdna2", sizeof(VitGemmPush));
@@ -155,6 +165,17 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
   pipe_["gelu"] = mk("vit_gelu_tanh", sizeof(VitGeluPush));
 
   load_mmproj(mmprojPath);
+  if (isMuse_) {
+    if (!hasCoop)
+      throw std::runtime_error("Muse ViT-G/14 requires RDNA3 cooperative matrix support");
+    pipe_["gemm_q4"] = mk("vit_gemm_q4g32", sizeof(VitGemmQPush));
+    pipe_["gemm_q8"] = mk("vit_gemm_q8g32", sizeof(VitGemmQPush));
+    pipe_["qkv_rope_muse"] = mk("vit_qkv_rope", sizeof(VitQkvRopePush), {1u});
+    pipe_["attn_d96"] = mk("vit_attn_d96", sizeof(VitAttnPush));
+    pipe_["gelu_erf"] = mk("vit_gelu_tanh", sizeof(VitGeluPush), {1u});
+    pipe_["pixel_shuffle"] = mk("vit_pixel_shuffle", sizeof(VitShufflePush));
+    layersPerSubmit_ = 5;
+  }
   if (const char *e = std::getenv("ENGINE_VIT_LAYERS_PER_SUBMIT")) {
     char *end = nullptr;
     const unsigned long v = std::strtoul(e, &end, 10);
@@ -162,15 +183,18 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
       layersPerSubmit_ = uint32_t(v);
   }
   if (verbose_) {
-    std::fprintf(stderr, "vision: loaded %s (%uL hidden=%u heads=%u merge=%u out=%u, %.1f MB VRAM)\n",
-                 mmprojPath.filename().c_str(), layers_, hidden_, heads_, spatialMerge_,
-                 outHidden_, arena_.size / 1e6);
+    uint64_t vram = arena_.size;
+    for (const auto &a : arenas_) vram += a.size;
+    std::fprintf(stderr, "vision: loaded %s (%s %uL hidden=%u heads=%u merge=%u out=%u, %.1f MB VRAM)\n",
+                 mmprojPath.filename().c_str(), isMuse_ ? "muse-1.5" : "qwen3vl",
+                 layers_, hidden_, heads_, spatialMerge_, outHidden_, vram / 1e6);
   }
 }
 
 VisionModel::~VisionModel() {
   gpu_.free(scratch_);
   gpu_.free(arena_);
+  for (auto &a : arenas_) gpu_.free(a);
 }
 
 void VisionModel::load_mmproj(const std::filesystem::path &path) {
@@ -265,8 +289,11 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
       skip(skip, vt);
     }
   }
-  if (!projType.empty() && projType != "qwen3vl_merger")
+  if (projType == "muse-glimmer-1.5") {
+    isMuse_ = true;
+  } else if (!projType.empty() && projType != "qwen3vl_merger") {
     throw std::runtime_error("unsupported mmproj clip.projector_type: " + projType);
+  }
   headDim_ = hidden_ / heads_;
   ffPad_ = ((ff_ + 31u) / 32u) * 32u;
 
@@ -365,6 +392,87 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     items.push_back(std::move(s));
   };
 
+  if (isMuse_) {
+    // Load raw tensors directly from mmap into <= 1 GiB Vulkan arenas (zero CPU copy/requant).
+    auto ggml_elem_bytes = [](uint32_t type) -> uint64_t {
+      if (type == 0u || type == 26u) return 4u;
+      if (type == 1u || type == 30u) return 2u;
+      if (type == 24u) return 1u;
+      throw std::runtime_error("unsupported Muse vision ggml type " + std::to_string(type));
+    };
+    const auto &tp = need("v.patch_embd.weight");
+    patchColsPad_ = uint32_t(tp.ne[0]);
+
+    struct RawItem {
+      std::string name;
+      uint32_t rows, cols;
+      uint64_t fileOff, bytes;
+      uint32_t arena = 0;
+      uint64_t arenaOff = 0;
+    };
+    std::vector<RawItem> ritems;
+    auto reg_raw = [&](const std::string &name, uint32_t rows, uint32_t cols) {
+      const auto &t = need(name);
+      uint64_t bytes = t.numel() * ggml_elem_bytes(t.type);
+      if (dataStart + t.offset + bytes > mf.size)
+        throw std::runtime_error("Muse vision tensor OOB: " + name);
+      ritems.push_back({name, rows, cols, dataStart + t.offset, bytes, 0, 0});
+    };
+
+    reg_raw("v.patch_embd.weight", hidden_, patchColsPad_);
+    reg_raw("v.pre_ln.weight", hidden_, 1u);
+    reg_raw("v.pre_ln.bias", hidden_, 1u);
+    for (uint32_t il = 0; il < layers_; ++il) {
+      std::string pfx = "v.blk." + std::to_string(il) + ".";
+      reg_raw(pfx + "ln1.weight", hidden_, 1u);
+      reg_raw(pfx + "ln1.bias", hidden_, 1u);
+      reg_raw(pfx + "attn_qk.q4", 2u * hidden_, hidden_);
+      reg_raw(pfx + "attn_qk.sm", 2u * hidden_, hidden_ / 32u);
+      reg_raw(pfx + "attn_qk.bias", 2u * hidden_, 1u);
+      reg_raw(pfx + "attn_v.i8", hidden_, hidden_);
+      reg_raw(pfx + "attn_v.sc", hidden_, hidden_ / 32u);
+      reg_raw(pfx + "attn_v.bias", hidden_, 1u);
+      reg_raw(pfx + "attn_out.q4", hidden_, hidden_);
+      reg_raw(pfx + "attn_out.sm", hidden_, hidden_ / 32u);
+      reg_raw(pfx + "attn_out.bias", hidden_, 1u);
+      reg_raw(pfx + "ln2.weight", hidden_, 1u);
+      reg_raw(pfx + "ln2.bias", hidden_, 1u);
+      reg_raw(pfx + "ffn_up.q4", ff_, hidden_);
+      reg_raw(pfx + "ffn_up.sm", ff_, hidden_ / 32u);
+      reg_raw(pfx + "ffn_up.bias", ff_, 1u);
+      reg_raw(pfx + "ffn_down.i8", hidden_, ff_);
+      reg_raw(pfx + "ffn_down.sc", hidden_, ff_ / 32u);
+      reg_raw(pfx + "ffn_down.bias", hidden_, 1u);
+    }
+    reg_raw("v.post_ln.weight", hidden_, 1u);
+    reg_raw("v.post_ln.bias", hidden_, 1u);
+    const uint32_t mergeDim = hidden_ * spatialMerge_ * spatialMerge_;
+    const auto &m0 = need("mm.0.weight");
+    const uint32_t mmMid = uint32_t(m0.ne[1]);
+    reg_raw("mm.0.weight", mmMid, mergeDim);
+    reg_raw("mm.1.weight", mmMid, mmMid);
+    reg_raw("mm.2.weight", outHidden_, mmMid);
+
+    const uint64_t arenaCap = 1ull << 30;
+    std::vector<uint64_t> used;
+    for (auto &it : ritems) {
+      uint64_t sz = (it.bytes + 255ull) & ~255ull;
+      uint32_t a = 0;
+      while (a < used.size() && used[a] + sz > arenaCap) ++a;
+      if (a == used.size()) used.push_back(0);
+      it.arena = a;
+      it.arenaOff = used[a];
+      used[a] += sz;
+    }
+    for (uint64_t u : used) arenas_.push_back(gpu_.alloc(u, "muse vision weights"));
+    for (const auto &it : ritems) {
+      gpu_.upload_stage(arenas_[it.arena], it.arenaOff, mf.base + it.fileOff, it.bytes);
+      w_[it.name] = {arenas_[it.arena].address + it.arenaOff, it.rows, it.cols};
+    }
+    gpu_.upload_flush();
+    return;
+  }
+
   // Sum Conv3D(kt=2) dual patch weights (patch_embd.weight + patch_embd.weight.1) for still images.
   {
     const auto &tw0 = need("v.patch_embd.weight");
@@ -426,7 +534,7 @@ void VisionModel::ensure_scratch(uint32_t nPatches) {
   uint32_t P = std::max(nPatches, 64u);
   uint32_t mergeSq = spatialMerge_ * spatialMerge_;
   uint32_t U = (P + mergeSq - 1u) / mergeSq;
-  uint32_t patchDim = 3u * patchSize_ * patchSize_;
+  uint32_t patchDim = isMuse_ ? patchColsPad_ : (3u * patchSize_ * patchSize_);
   uint64_t at = 0;
   auto reg = [&](const char *name, uint64_t bytes) {
     soff_[name] = at;
@@ -435,15 +543,24 @@ void VisionModel::ensure_scratch(uint32_t nPatches) {
   reg("patches", uint64_t(P) * patchDim * 4u);
   reg("pos_emb", uint64_t(P) * hidden_ * 4u);
   reg("pos_xy", uint64_t(P) * 8u);
+  if (isMuse_) reg("gather", uint64_t(P) * 4u);
   reg("x", uint64_t(P) * hidden_ * 4u);
   reg("cur", uint64_t(P) * hidden_ * 4u);
-  reg("qkv", uint64_t(P) * 3u * hidden_ * 4u);
+  reg("qkv", uint64_t(P) * (isMuse_ ? 2u : 3u) * hidden_ * 4u);
+  if (isMuse_) reg("v_lin", uint64_t(P) * hidden_ * 4u);
   reg("q", uint64_t(P) * hidden_ * 2u);
   reg("k", uint64_t(P) * hidden_ * 2u);
   reg("v", uint64_t(P) * hidden_ * 2u);
   reg("attn_o", uint64_t(P) * hidden_ * 4u);
   reg("ffn", uint64_t(P) * ffPad_ * 4u);
-  reg("mm_hid", uint64_t(U) * (hidden_ * mergeSq) * 4u);
+  if (isMuse_) {
+    const uint32_t mmMid = w_.at("mm.0.weight").rows;
+    reg("ps_out", uint64_t(U) * (hidden_ * mergeSq) * 4u);
+    reg("mm_hid", uint64_t(U) * mmMid * 4u);
+    reg("mm_hid2", uint64_t(U) * mmMid * 4u);
+  } else {
+    reg("mm_hid", uint64_t(U) * (hidden_ * mergeSq) * 4u);
+  }
   reg("mm_out", uint64_t(U) * outHidden_ * 4u);
 
   scratch_ = gpu_.alloc(at, "vision scratch");
@@ -463,6 +580,10 @@ void VisionModel::fill_mrope_coords(uint32_t basePos, uint32_t nx, uint32_t ny,
 
 void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t height,
                                 std::vector<float> &outEmbeddings) {
+  if (isMuse_) {
+    encode_muse_rgb_u8(rgb, width, height, outEmbeddings);
+    return;
+  }
   const uint32_t factor = patchSize_ * spatialMerge_;
   if (!rgb || width == 0 || height == 0 || (width % factor) != 0 || (height % factor) != 0)
     throw std::runtime_error("vision image dims must be nonzero multiples of 32");
@@ -574,7 +695,7 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     gemm(pfx + "attn_qkv.weight", R("cur"), R("qkv"), nPatches, pfx + "attn_qkv.bias", 0ull);
     gpu_.barrier();
 
-    VitQkvRopePush qr{R("qkv"), R("pos_xy"), R("q"), R("k"), R("v"),
+    VitQkvRopePush qr{R("qkv"), R("pos_xy"), R("q"), R("k"), R("v"), 0ull,
                       heads_, headDim_, hidden_, ropeTheta_};
     gpu_.dispatch(pipe_["qkv_rope"], qr, heads_, nPatches);
     gpu_.barrier();
@@ -634,6 +755,240 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   const double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::fprintf(stderr, "vision: encoded in %.0f ms\n", ms);
+
+  outEmbeddings.resize(size_t(nUnits) * outHidden_);
+  gpu_.download(scratch_, soff_["mm_out"], outEmbeddings.data(), outEmbeddings.size() * 4u);
+}
+
+void VisionModel::encode_muse_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t height,
+                                     std::vector<float> &outEmbeddings) {
+  const uint32_t factor = patchSize_ * spatialMerge_; // 28
+  if (!rgb || width == 0 || height == 0 || (width % factor) != 0 || (height % factor) != 0)
+    throw std::runtime_error("Muse vision image dims must be nonzero multiples of 28");
+
+  const uint32_t Wp = width / patchSize_;
+  const uint32_t Hp = height / patchSize_;
+  const uint32_t nPatches = Wp * Hp;
+  const uint32_t nUnits = nPatches / (spatialMerge_ * spatialMerge_);
+  const uint32_t patchDim = patchColsPad_; // 608 (588 padded to 32)
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string lps = layersPerSubmit_ ? std::to_string(layersPerSubmit_) : "all";
+  std::fprintf(stderr, "vision(muse): encoding %ux%u (%u patches, %u tokens, layers/submit=%s)\n",
+               width, height, nPatches, nUnits, lps.c_str());
+
+  ensure_scratch(nPatches);
+
+  // 1. Build 32x32 sparse window grouping permutation (`sp_perm`), inverse, and composed pixel-shuffle gather.
+  const uint32_t S = posGridSide_; // 32
+  const uint32_t nWinH = (Hp + S - 1u) / S;
+  const uint32_t nWinW = (Wp + S - 1u) / S;
+  std::vector<uint32_t> spPerm;
+  spPerm.reserve(nPatches);
+  std::vector<std::pair<uint32_t, uint32_t>> windows;
+  for (uint32_t wy = 0; wy < nWinH; ++wy) {
+    for (uint32_t wx = 0; wx < nWinW; ++wx) {
+      const uint32_t off = uint32_t(spPerm.size());
+      for (uint32_t hh = 0; hh < S; ++hh) {
+        for (uint32_t ww = 0; ww < S; ++ww) {
+          const uint32_t gy = wy * S + hh;
+          const uint32_t gx = wx * S + ww;
+          if (gy < Hp && gx < Wp) spPerm.push_back(gy * Wp + gx);
+        }
+      }
+      const uint32_t cnt = uint32_t(spPerm.size()) - off;
+      if (cnt > 0u) windows.emplace_back(off, cnt);
+    }
+  }
+  std::vector<uint32_t> invPerm(nPatches);
+  for (uint32_t i = 0; i < nPatches; ++i) invPerm[spPerm[i]] = i;
+
+  std::vector<uint32_t> gather;
+  gather.reserve(nPatches);
+  for (uint32_t oy = 0; oy < Hp / spatialMerge_; ++oy)
+    for (uint32_t ox = 0; ox < Wp / spatialMerge_; ++ox)
+      for (uint32_t ry = 0; ry < spatialMerge_; ++ry)
+        for (uint32_t rx = 0; rx < spatialMerge_; ++rx)
+          gather.push_back(invPerm[(oy * spatialMerge_ + ry) * Wp + (ox * spatialMerge_ + rx)]);
+
+  // 2. Pack patches, bilinear (align_corners=false) pos_emb, and 1-indexed 2D RoPE coords in sp_perm order.
+  std::vector<float> patches(size_t(nPatches) * patchDim, 0.0f);
+  std::vector<float> posEmb(size_t(nPatches) * hidden_);
+  std::vector<uint32_t> posXY(size_t(nPatches) * 2u);
+
+  float invStd[3];
+  for (int c = 0; c < 3; ++c) invStd[c] = 1.0f / (255.0f * std_[c]);
+  const float sfW = float(Wp) / float(S);
+  const float sfH = float(Hp) / float(S);
+
+  for (uint32_t i = 0; i < nPatches; ++i) {
+    const uint32_t orig = spPerm[i];
+    const uint32_t py = orig / Wp;
+    const uint32_t px = orig % Wp;
+    posXY[i * 2u + 0u] = px + 1u; // 1-indexed pos_w
+    posXY[i * 2u + 1u] = py + 1u; // 1-indexed pos_h
+
+    float *dstP = patches.data() + size_t(i) * patchDim;
+    const uint32_t yBase = py * patchSize_;
+    const uint32_t xBase = px * patchSize_;
+    for (uint32_t c = 0; c < 3u; ++c) {
+      const float mOverS = mean_[c] / std_[c];
+      const float is = invStd[c];
+      float *dstC = dstP + c * patchSize_ * patchSize_;
+      for (uint32_t iy = 0; iy < patchSize_; ++iy) {
+        const uint8_t *row = rgb + (size_t(yBase + iy) * width + xBase) * 3u;
+        for (uint32_t ix = 0; ix < patchSize_; ++ix)
+          dstC[iy * patchSize_ + ix] = float(row[ix * 3u + c]) * is - mOverS;
+      }
+    }
+
+    // PyTorch / ggml_interpolate align_corners=false bilinear resize of [S, S, hidden_]
+    const float fy = (float(py) + 0.5f) / sfH - 0.5f;
+    const float fx = (float(px) + 0.5f) / sfW - 0.5f;
+    const int y0i = std::max(0, std::min(int(std::floor(fy)), int(S) - 1));
+    const int x0i = std::max(0, std::min(int(std::floor(fx)), int(S) - 1));
+    const int y1i = std::max(0, std::min(int(std::floor(fy)) + 1, int(S) - 1));
+    const int x1i = std::max(0, std::min(int(std::floor(fx)) + 1, int(S) - 1));
+    const float dy = std::max(0.0f, std::min(fy - float(y0i), 1.0f));
+    const float dx = std::max(0.0f, std::min(fx - float(x0i), 1.0f));
+    const float w00 = (1.0f - dx) * (1.0f - dy);
+    const float w01 = dx * (1.0f - dy);
+    const float w10 = (1.0f - dx) * dy;
+    const float w11 = dx * dy;
+    const float *e00 = posEmbCpu_.data() + (size_t(y0i) * S + size_t(x0i)) * hidden_;
+    const float *e01 = posEmbCpu_.data() + (size_t(y0i) * S + size_t(x1i)) * hidden_;
+    const float *e10 = posEmbCpu_.data() + (size_t(y1i) * S + size_t(x0i)) * hidden_;
+    const float *e11 = posEmbCpu_.data() + (size_t(y1i) * S + size_t(x1i)) * hidden_;
+    float *dstE = posEmb.data() + size_t(i) * hidden_;
+    for (uint32_t d = 0; d < hidden_; ++d)
+      dstE[d] = w00 * e00[d] + w01 * e01[d] + w10 * e10[d] + w11 * e11[d];
+  }
+
+  gpu_.upload(scratch_, soff_["patches"], patches.data(), patches.size() * 4u);
+  gpu_.upload(scratch_, soff_["pos_emb"], posEmb.data(), posEmb.size() * 4u);
+  gpu_.upload(scratch_, soff_["pos_xy"], posXY.data(), posXY.size() * 4u);
+  gpu_.upload(scratch_, soff_["gather"], gather.data(), gather.size() * 4u);
+
+  const uint64_t SA = scratch_.address;
+  auto R = [&](const char *name) { return SA + soff_[name]; };
+  auto gemmF16 = [&](const std::string &wname, uint64_t x, uint64_t y, uint32_t T, uint64_t residual) {
+    const Weight &wt = w_.at(wname);
+    VitGemmPush p{wt.addr, x, y, 0ull, residual, wt.cols, wt.rows, T};
+    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + 127u) / 128u);
+  };
+  auto gemmQ4 = [&](const std::string &pfx, uint64_t x, uint64_t y, uint32_t T,
+                    const std::string &bname, uint64_t residual) {
+    const Weight &wt = w_.at(pfx + ".q4");
+    const Weight &sm = w_.at(pfx + ".sm");
+    uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
+    VitGemmQPush p{wt.addr, sm.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
+    gpu_.dispatch(pipe_["gemm_q4"], p, (wt.rows + 127u) / 128u, (T + 127u) / 128u);
+  };
+  auto gemmQ8 = [&](const std::string &pfx, uint64_t x, uint64_t y, uint32_t T,
+                    const std::string &bname, uint64_t residual) {
+    const Weight &wt = w_.at(pfx + ".i8");
+    const Weight &sc = w_.at(pfx + ".sc");
+    uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
+    VitGemmQPush p{wt.addr, sc.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
+    gpu_.dispatch(pipe_["gemm_q8"], p, (wt.rows + 127u) / 128u, (T + 127u) / 128u);
+  };
+
+  gpu_.begin();
+
+  // Patch Conv3D(still, summed temporal slabs) + 2D pos_emb -> pre-LN
+  gemmF16("v.patch_embd.weight", R("patches"), R("x"), nPatches, R("pos_emb"));
+  gpu_.barrier();
+  VitLnPush preLn{R("x"), w_.at("v.pre_ln.weight").addr, w_.at("v.pre_ln.bias").addr, R("x"), hidden_, eps_};
+  gpu_.dispatch(pipe_["ln"], preLn, nPatches);
+  gpu_.barrier();
+
+  const float attnScale = 1.0f / std::sqrt(float(headDim_));
+  for (uint32_t il = 0; il < layers_; ++il) {
+    std::string pfx = "v.blk." + std::to_string(il) + ".";
+
+    VitLnPush ln1{R("x"), w_.at(pfx + "ln1.weight").addr, w_.at(pfx + "ln1.bias").addr,
+                  R("cur"), hidden_, eps_};
+    gpu_.dispatch(pipe_["ln"], ln1, nPatches);
+    gpu_.barrier();
+
+    gemmQ4(pfx + "attn_qk", R("cur"), R("qkv"), nPatches, pfx + "attn_qk.bias", 0ull);
+    gemmQ8(pfx + "attn_v", R("cur"), R("v_lin"), nPatches, pfx + "attn_v.bias", 0ull);
+    gpu_.barrier();
+
+    VitQkvRopePush qr{R("qkv"), R("pos_xy"), R("q"), R("k"), R("v"), R("v_lin"),
+                      heads_, headDim_, hidden_, ropeTheta_};
+    gpu_.dispatch(pipe_["qkv_rope_muse"], qr, heads_, nPatches);
+    gpu_.barrier();
+
+    const bool isGlobal = (il == layers_ - 1u) || ((il + 1u) % 4u == 0u);
+    if (isGlobal) {
+      VitAttnPush at{R("q"), R("k"), R("v"), R("attn_o"), nPatches, heads_, headDim_, attnScale};
+      gpu_.dispatch(pipe_["attn_d96"], at, (nPatches + 63u) / 64u, heads_);
+    } else {
+      for (const auto &[wOff, wLen] : windows) {
+        const uint64_t qkvByteOff = uint64_t(wOff) * hidden_ * 2ull;
+        const uint64_t oByteOff = uint64_t(wOff) * hidden_ * 4ull;
+        VitAttnPush at{R("q") + qkvByteOff, R("k") + qkvByteOff, R("v") + qkvByteOff,
+                       R("attn_o") + oByteOff, wLen, heads_, headDim_, attnScale};
+        gpu_.dispatch(pipe_["attn_d96"], at, (wLen + 63u) / 64u, heads_);
+      }
+    }
+    gpu_.barrier();
+
+    gemmQ4(pfx + "attn_out", R("attn_o"), R("x"), nPatches, pfx + "attn_out.bias", R("x"));
+    gpu_.barrier();
+
+    VitLnPush ln2{R("x"), w_.at(pfx + "ln2.weight").addr, w_.at(pfx + "ln2.bias").addr,
+                  R("cur"), hidden_, eps_};
+    gpu_.dispatch(pipe_["ln"], ln2, nPatches);
+    gpu_.barrier();
+
+    gemmQ4(pfx + "ffn_up", R("cur"), R("ffn"), nPatches, pfx + "ffn_up.bias", 0ull);
+    gpu_.barrier();
+
+    VitGeluPush gl{R("ffn"), ff_, ff_, nPatches};
+    gpu_.dispatch(pipe_["gelu_erf"], gl, (ff_ + 255u) / 256u, nPatches);
+    gpu_.barrier();
+
+    gemmQ8(pfx + "ffn_down", R("ffn"), R("x"), nPatches, pfx + "ffn_down.bias", R("x"));
+    gpu_.barrier();
+
+    if (layersPerSubmit_ && (il + 1u) % layersPerSubmit_ == 0u && il + 1u < layers_) {
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
+  }
+
+  // Post-LN -> un-permute + channel-outer 2x2 pixel-shuffle -> adapter MLP (exact GELU) -> vision_projection
+  VitLnPush postLn{R("x"), w_.at("v.post_ln.weight").addr, w_.at("v.post_ln.bias").addr,
+                   R("x"), hidden_, eps_};
+  gpu_.dispatch(pipe_["ln"], postLn, nPatches);
+  gpu_.barrier();
+
+  VitShufflePush sp{R("x"), R("gather"), R("ps_out"), hidden_, nUnits};
+  gpu_.dispatch(pipe_["pixel_shuffle"], sp, (hidden_ + 255u) / 256u, nUnits);
+  gpu_.barrier();
+
+  const uint32_t mmMid = w_.at("mm.0.weight").rows;
+  gemmF16("mm.0.weight", R("ps_out"), R("mm_hid"), nUnits, 0ull);
+  gpu_.barrier();
+  VitGeluPush g0{R("mm_hid"), mmMid, mmMid, nUnits};
+  gpu_.dispatch(pipe_["gelu_erf"], g0, (mmMid + 255u) / 256u, nUnits);
+  gpu_.barrier();
+
+  gemmF16("mm.1.weight", R("mm_hid"), R("mm_hid2"), nUnits, 0ull);
+  gpu_.barrier();
+  VitGeluPush g1{R("mm_hid2"), mmMid, mmMid, nUnits};
+  gpu_.dispatch(pipe_["gelu_erf"], g1, (mmMid + 255u) / 256u, nUnits);
+  gpu_.barrier();
+
+  gemmF16("mm.2.weight", R("mm_hid2"), R("mm_out"), nUnits, 0ull);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "vision(muse): encoded in %.0f ms\n", ms);
 
   outEmbeddings.resize(size_t(nUnits) * outHidden_);
   gpu_.download(scratch_, soff_["mm_out"], outEmbeddings.data(), outEmbeddings.size() * 4u);

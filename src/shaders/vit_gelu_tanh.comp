@@ -3,11 +3,20 @@
 // over [T, padD] FP32 elements (with cols [D .. padD) forced to 0.0).
 #include "common.glsl"
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint EXACT_ERF = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t buf;
   uint D, padD, T;
 } p;
+
+float erf_approx(float z) {
+  float a = abs(z);
+  float t = 1.0 / (1.0 + 0.3275911 * a);
+  float poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  float e = 1.0 - poly * exp(-a * a);
+  return (z >= 0.0) ? e : -e;
+}
 
 void main() {
   uint d = gl_GlobalInvocationID.x;
@@ -19,6 +28,10 @@ void main() {
     return;
   }
   float x = F32(p.buf + byteOff).v[0];
-  float u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0);
-  F32(p.buf + byteOff).v[0] = 0.5 * x * (1.0 + tanh(u));
+  if (EXACT_ERF != 0u) {
+    F32(p.buf + byteOff).v[0] = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));
+  } else {
+    float u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0);
+    F32(p.buf + byteOff).v[0] = 0.5 * x * (1.0 + tanh(u));
+  }
 }

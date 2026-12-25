@@ -17,11 +17,38 @@ def find_mmproj_file(model_path):
     abs_p = os.path.abspath(model_path)
     dirs = [abs_p, os.path.dirname(abs_p), os.path.join(os.path.dirname(abs_p), "qwen4")] if os.path.isdir(abs_p) else [os.path.dirname(abs_p)]
     for d in dirs:
-        for cand in ("mmproj-F16.gguf", "mmproj-BF16.gguf"):
+        for cand in ("mmproj-Muse-Glimmer-1.5-INT4.gguf", "mmproj-F16.gguf", "mmproj-BF16.gguf"):
             p = os.path.join(d, cand)
             if os.path.isfile(p):
                 return p
     return ""
+
+
+def muse_glimmer_grid_size(w, h, patch_hw=28, max_tokens=4096):
+    """Aspect-ratio preserving target (width, height) matching MuseGlimmerImageProcessor / llama.cpp."""
+    if w <= 0 or h <= 0:
+        raise ValueError("image dimensions must be positive")
+    i_nph = h / patch_hw
+    i_npw = w / patch_hw
+    ratio = (i_npw / i_nph) if i_nph > 0.0 else 1.0
+    if i_nph * i_npw > max_tokens:
+        i_nph = math.sqrt(max_tokens / ratio)
+        i_npw = i_nph * ratio
+    hs = (math.floor(i_nph), math.ceil(i_nph))
+    ws = (math.floor(i_npw), math.ceil(i_npw))
+    target_ar = h / w
+    best_nph, best_npw, best_d = -1, -1, 0.0
+    for nph in hs:
+        for npw in ws:
+            if nph < 1 or npw < 1 or nph * npw > max_tokens:
+                continue
+            d = abs(nph / npw - target_ar)
+            if best_nph < 0 or d < best_d or (d == best_d and nph * npw > best_nph * best_npw):
+                best_nph, best_npw, best_d = nph, npw, d
+    if best_nph < 0:
+        best_nph = max(1, round(i_nph))
+        best_npw = max(1, round(i_npw))
+    return best_npw * patch_hw, best_nph * patch_hw
 
 
 def smart_resize_image(w, h, factor=32, min_pixels=DEFAULT_IMAGE_MIN_PIXELS, max_pixels=DEFAULT_IMAGE_MAX_TOKENS * 1024):

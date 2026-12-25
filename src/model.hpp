@@ -268,7 +268,7 @@ private:
                   uint32_t tapStrideFloats);
   void muse_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits);
   std::vector<float> muse_step(uint32_t token, int stopAfter);
-  void muse_prefill(const std::vector<uint32_t> &ids);
+  void muse_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void muse_verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits);
   void muse_flush_dflash2_commit();

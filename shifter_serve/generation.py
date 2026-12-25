@@ -40,6 +40,7 @@ from .prompt import (
     _load_tokenizer,
     fetch_image_bytes,
     find_mmproj_file,
+    muse_glimmer_grid_size,
     normalize_messages,
     smart_resize_image,
 )
@@ -48,6 +49,9 @@ from .tool_grammar import ATEM_XML_RE, TOOL_XML_RE, token_byte_table, tool_gramm
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 MUSE_EOS = (200008, 200001)     # <|eot|>, <|end_of_text|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
+MUSE_IMAGE_START_ID = 200080    # <|image_start|>
+MUSE_IMAGE_END_ID = 200081      # <|image_end|>
+MUSE_IMAGE_TOKEN_ID = 200092    # <|patch|>
 # The following helps AI agents split the thinking block from the answer. The
 # close tag is recognised only at a line boundary (start of the buffer, start of
 # a line, or just arrived at the end of the buffer), matching llama.cpp; a tag
@@ -159,10 +163,11 @@ class Model:
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):
             mmproj = ""
-        elif not mmproj and self.is_qwen4:
+        elif not mmproj and (self.is_qwen4 or self.is_muse):
             mmproj = find_mmproj_file(args.model)
         self.allow_local_images = args.host in ("127.0.0.1", "localhost", "::1")
-        self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, int(args.image_max_tokens) * 1024)
+        self.image_max_tokens = max(1, int(args.image_max_tokens))
+        self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, self.image_max_tokens * 1024)
         self._img_cache = {}
         self._img_lock = threading.Lock()
         self._tok_count_cache = {}
@@ -394,7 +399,9 @@ class Model:
 
     def _prep_image(self, url):
         raw = fetch_image_bytes(url, allow_local=self.allow_local_images)
-        key = hashlib.sha256(raw).hexdigest()[:24] + f":{self.image_max_pixels}"
+        is_muse = getattr(self, "is_muse", False)
+        cap_key = self.image_max_tokens if is_muse else self.image_max_pixels
+        key = hashlib.sha256(raw).hexdigest()[:24] + f":{'m' if is_muse else 'q'}:{cap_key}"
         with self._img_lock:
             hit = self._img_cache.get(key)
             if hit is not None:
@@ -402,13 +409,21 @@ class Model:
         from PIL import Image, ImageOps
         with Image.open(io.BytesIO(raw)) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
-            w_bar, h_bar = smart_resize_image(im.width, im.height, factor=32,
-                                              min_pixels=DEFAULT_IMAGE_MIN_PIXELS,
-                                              max_pixels=self.image_max_pixels)
-            if (w_bar, h_bar) != (im.width, im.height):
-                im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+            if is_muse:
+                w_bar, h_bar = muse_glimmer_grid_size(im.width, im.height, patch_hw=28,
+                                                      max_tokens=self.image_max_tokens)
+                if (w_bar, h_bar) != (im.width, im.height):
+                    im = im.resize((w_bar, h_bar), Image.Resampling.BILINEAR)
+                factor = 28
+            else:
+                w_bar, h_bar = smart_resize_image(im.width, im.height, factor=32,
+                                                  min_pixels=DEFAULT_IMAGE_MIN_PIXELS,
+                                                  max_pixels=self.image_max_pixels)
+                if (w_bar, h_bar) != (im.width, im.height):
+                    im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+                factor = 32
             rgb_bytes = im.tobytes()
-        nx, ny = w_bar // 32, h_bar // 32
+        nx, ny = w_bar // factor, h_bar // factor
         img_hash = hashlib.sha256(rgb_bytes).hexdigest()[:16] + f":{nx}x{ny}"
         rec = {
             "width": w_bar,
@@ -431,6 +446,7 @@ class Model:
         sentinels = {}
         out = []
         idx = 0
+        is_muse = getattr(self, "is_muse", False)
         for m in msgs:
             c = m.get("content")
             if isinstance(c, list):
@@ -438,14 +454,17 @@ class Model:
                 changed = False
                 for part in c:
                     if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
-                        if not self.is_qwen4 or not self.engine.vision:
-                            raise ValueError("image inputs require a Qwen4 model loaded with --mmproj")
+                        if not (self.is_qwen4 or is_muse) or not self.engine.vision:
+                            raise ValueError("image inputs require a vision-capable model loaded with --mmproj")
                         url = _extract_image_url(part)
                         info = self._prep_image(url)
                         tag = f"__SHIFTER_IMG_{uid}_{idx}__"
                         idx += 1
                         sentinels[tag] = info
-                        new_parts.append({"type": "text", "text": f"<|vision_start|>{tag}<|vision_end|>"})
+                        # Muse chat_template esc() rewrites `<|`, so keep sentinel plain ASCII and inject
+                        # <|image_start|>/<|patch|>/<|image_end|> token ids after template rendering.
+                        txt = tag if is_muse else f"<|vision_start|>{tag}<|vision_end|>"
+                        new_parts.append({"type": "text", "text": txt})
                         changed = True
                     else:
                         new_parts.append(part)
@@ -460,6 +479,7 @@ class Model:
     def _encode_with_sentinels(self, text, sentinels):
         if not sentinels:
             return self.tok.encode(text, add_special_tokens=False).ids, []
+        is_muse = getattr(self, "is_muse", False)
         pat = re.compile("|".join(re.escape(k) for k in sentinels))
         keys = []
         spans = []
@@ -468,8 +488,14 @@ class Model:
             if m.start() > pos:
                 keys.extend(self.tok.encode(text[pos:m.start()], add_special_tokens=False).ids)
             info = sentinels[m.group(0)]
-            spans.append({"offset": len(keys), **info})
-            keys.extend([(QWEN4_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
+            if is_muse:
+                keys.append(MUSE_IMAGE_START_ID)
+                spans.append({"offset": len(keys), **info})
+                keys.extend([(MUSE_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
+                keys.append(MUSE_IMAGE_END_ID)
+            else:
+                spans.append({"offset": len(keys), **info})
+                keys.extend([(QWEN4_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
             pos = m.end()
         if pos < len(text):
             keys.extend(self.tok.encode(text[pos:], add_special_tokens=False).ids)

@@ -11,6 +11,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from shifter_serve.output import MuseParser  # noqa: E402
+from shifter_serve.prompt import muse_glimmer_grid_size  # noqa: E402
+from shifter_serve import generation  # noqa: E402
 
 TOOLS = [
     {"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
@@ -73,6 +75,31 @@ class TestMuseParser(unittest.TestCase):
         )
         self.assertEqual(len(p3.calls), 1)
         self.assertEqual(json.loads(p3.calls[0]["function"]["arguments"]), {"path": "a"})
+
+
+class TestMuseVisionHelpers(unittest.TestCase):
+    def test_grid_size_multiples_of_28_and_cap(self):
+        for w, h in ((448, 224), (1920, 1080), (4000, 3000), (10, 10), (1000, 100)):
+            tw, th = muse_glimmer_grid_size(w, h, patch_hw=28, max_tokens=1024)
+            self.assertEqual(tw % 28, 0)
+            self.assertEqual(th % 28, 0)
+            self.assertGreaterEqual(tw, 28)
+            self.assertGreaterEqual(th, 28)
+            self.assertLessEqual((tw // 28) * (th // 28), 1024)
+
+    def test_encode_with_sentinels_emits_muse_image_tokens(self):
+        from types import SimpleNamespace
+        m = generation.Model.__new__(generation.Model)
+        m.is_muse = True
+        m.tok = SimpleNamespace(encode=lambda s, add_special_tokens=False: SimpleNamespace(ids=[ord(c) for c in s]))
+        info = {"width": 56, "height": 28, "nx": 2, "ny": 1, "n_vis": 2, "hash": "abc:2x1", "rgb_b64": ""}
+        keys, spans = m._encode_with_sentinels("A__IMG__B", {"__IMG__": info})
+        self.assertEqual(keys, [ord("A"), generation.MUSE_IMAGE_START_ID,
+                                (generation.MUSE_IMAGE_TOKEN_ID, "abc:2x1"),
+                                (generation.MUSE_IMAGE_TOKEN_ID, "abc:2x1"),
+                                generation.MUSE_IMAGE_END_ID, ord("B")])
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]["offset"], 2)
 
 
 if __name__ == "__main__":

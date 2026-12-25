@@ -231,6 +231,8 @@ void Model::muse_init(const std::filesystem::path &spv) {
     if (opt_.specK == 0u) opt_.specK = dflash2_->max_draft();
     specTaps_ = gpu_.alloc(uint64_t(MuseMaxVerify) * dflash2_->num_taps() * H * 4ull, "muse verify taps");
   }
+  if (!opt_.mmproj.empty())
+    vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
 
   uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MuseMaxVerify : 1u) * c.vocab * 4ull;
   ioLogitsOff_ = H * 4ull + 256ull;
@@ -251,10 +253,11 @@ void Model::muse_init(const std::filesystem::path &spv) {
   reset();
   if (opt_.verbose)
     std::fprintf(stderr,
-                 "muse: %u layers (%u swa-2048 + %u global), resident %.2f GiB, swa %.1f MiB, global kv %s (%u pos, %u B/row)%s\n",
+                 "muse: %u layers (%u swa-2048 + %u global), resident %.2f GiB, swa %.1f MiB, global kv %s (%u pos, %u B/row)%s%s\n",
                  c.layers, swaCount, globCount, gpu_.allocated() / 1073741824.0,
                  state_.size / 1048576.0, kv_.sparse ? "sparse" : "eager",
-                 opt_.capacity, kvElemBytes_, dflash2_ ? " + DFlash-2" : "");
+                 opt_.capacity, kvElemBytes_, dflash2_ ? " + DFlash-2" : "",
+                 vision_ ? " + Vision" : "");
 }
 
 void Model::muse_upload_weights() {
@@ -600,10 +603,11 @@ std::vector<float> Model::muse_step(uint32_t token, int stopAfter) {
   return lastLogits_;
 }
 
-void Model::muse_prefill(const std::vector<uint32_t> &ids) {
+void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images) {
   muse_flush_dflash2_commit();
   if (ids.empty()) return;
-  if (ids.size() == 1u && !lpTargets_) {
+  const bool hasImages = images && !images->empty();
+  if (ids.size() == 1u && !lpTargets_ && !hasImages) {
     muse_step(ids[0], -1);
     return;
   }
@@ -624,8 +628,25 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
     const bool lastChunk = (off + Tn == total);
     float *hEmb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
     for (uint32_t t = 0; t < Tn; ++t) {
-      embed_token(ids[off + t], hEmb + uint64_t(t) * H);
-      rmsnorm_cpu_inplace(hEmb + uint64_t(t) * H, H, c.eps);
+      const uint32_t absIdx = off + t;
+      float *dst = hEmb + uint64_t(t) * H;
+      bool usedVis = false;
+      if (hasImages) {
+        for (const auto &sp : *images) {
+          const uint32_t nVis = sp.nx * sp.ny;
+          if (absIdx >= sp.tokenOffset && absIdx < sp.tokenOffset + nVis) {
+            const uint32_t vIdx = absIdx - sp.tokenOffset;
+            if (size_t(vIdx + 1u) * H > sp.emb.size())
+              throw sq::Error("vision embedding span size mismatch");
+            std::memcpy(dst, sp.emb.data() + size_t(vIdx) * H, size_t(H) * 4u);
+            usedVis = true;
+            break;
+          }
+        }
+      }
+      if (!usedVis)
+        embed_token(ids[absIdx], dst);
+      rmsnorm_cpu_inplace(dst, H, c.eps);
     }
 
     const bool needDflash = dflash2_ && (off + Tn > dflashKeepStart);

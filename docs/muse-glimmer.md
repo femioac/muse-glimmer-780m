@@ -188,15 +188,24 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
   - `muse_verify_commit` 将 DFlash-2 上下文 KV 注入延迟合并到下一轮 `draft_block` 同一 Vulkan command buffer 头部执行（在 `snapshot`/`step`/`prefill`/`verify_forward` 前自动 flush，`reset`/`restore` 时丢弃），省去每轮一次同步 fence 等待并即时向客户端流式返回已验证 token。
   - **780M 实测收益**：DFlash-2 草稿块耗时 **`33.55 → 32.16 ms`**（`-1.4 ms`），LRU 代码生成单轮端到端延迟 **`239.4 → 230.1 ms/rnd`**（**`-9.3 ms/rnd`**，`-3.9%`）。
 - **专项单元测试补充**（`tests/tool_grammar_test.cpp`、`tests/test_tool_grammar.py`、`tests/test_muse_parser.py`）：
-  - 补全 C++ ATEM 语法自动机与掩码等价性回归（`make test-grammar` 全通过）、Python ATEM/namespace 测试以及 `MuseParser` 跨 chunk 切分/多段路由/类型保留/`finalize` 边界测试（`unittest` **176/176 OK**）。
+  - 补全 C++ ATEM 语法自动机与掩码等价性回归（`make test-grammar` 全通过）、Python ATEM/namespace 测试以及 `MuseParser` 跨 chunk 切分/多段路由/类型保留/`finalize` 边界测试（`unittest` **178/178 OK**）。
+
+### 5.6 已完成的 P5（ViT-G/14 视觉编码器原生 INT4/INT8 接入与多模态服务打通）
+
+- **无损直搬打包器**（`tools/pack_muse_vision.py`）：
+  - 直接从 Meta `Muse-Glimmer-1.5-30B-INT4` shard 4 提取 50 层 ViT-G/14 视觉塔、`vision_adapter` 与 `vision_projection`，原样保留 IMATRIX 校准的 `int4_affine (g=32)`（`q_proj+k_proj` 融合为 `attn_qk`、`attn.proj`、`mlp.fc1`）与 `int8_symmetric (g=32)`（`v_proj`、`mlp.fc2`），零重静态反量化损失；`patch_embedding` 折叠 `pt=2` 静态图像双帧并对齐到 32 列。
+  - **转换耗时与产物体积**：全量 959 张量仅 **`1.99 s`** 打包至 `models/muse-glimmer/mmproj-Muse-Glimmer-1.5-INT4.gguf`（**`1.545 GiB`**）。
+- **纯 Vulkan RDNA3 视觉着色器与运行时**（`src/shaders/vit_gemm_q4g32.comp`、`src/shaders/vit_gemm_q8g32.comp`、`src/shaders/vit_attn_d96.comp`、`src/shaders/vit_pixel_shuffle.comp`、`src/shaders/vit_qkv_rope.comp`、`src/shaders/vit_gelu_tanh.comp`、`src/vision.*`、`src/muse.cpp`、`src/prefill.cpp`）：
+  - `vit_gemm_q4g32` / `vit_gemm_q8g32`：`KS=32` 精确对齐 `group_size=32`，在 LDS 阶段反量化至 FP16 供 8-wave WMMA 计算，权重带宽分别降 `3.2×` / `1.88×`。
+  - `vit_attn_d96`：支持 `dHead=96` 双向 FlashAttention，37 层局部窗口层按 `32×32` 窗口切片零浪费分派，13 层全局层全序列分派；配合 `align_corners=false` 双线性位置编码插值、1-indexed `(pos_w, pos_h)` 2D RoPE、精确 `erf` GELU 及通道外置 2×2 `vit_pixel_shuffle`。
+  - `shifter_serve`（`shifter_serve/prompt.py`、`shifter_serve/generation.py`）：自动探测 `mmproj-Muse-Glimmer-1.5-INT4.gguf`，实现 `muse_glimmer_grid_size(factor=28)`、绕过模板 `esc()` 注入 `<|image_start|>`/`<|patch|>`/`<|image_end|>` 并支持图像哈希 KV 前缀缓存（同时覆盖 `/v1/chat/completions` 与 `/v1/responses`）。
+- **780M 实测验证结果**：
+  - **显存占用**：Target FQ4 + DFlash-2 + 50 层 ViT-G/14 全量常驻总显存 **`16.63 GiB`**（视觉塔仅 `1.65 GB`，仍低于旧版纯文本 `SHI4-G8` 的 `16.95 GiB`）。
+  - **编码速度与多窗口精度**：`448×224`（512 patches / 128 视觉 token）编码 **`461 ms`**（解码 `22.5 tok/s`，二轮 `live@407` 零重编码命中）；`1008×560`（2880 patches / 6 个稀疏窗口 / 720 视觉 token）编码 **`3.27 s`**（解码 **`24.2 tok/s`**，`spec 5.76/rnd`），四角图形与颜色 100% 准确识别。
 
 ---
 
 ## 6. 后续仍可推进的优化与功能事项
 
-按收益与工程投入排序：
-
-1. **ViT-G/14 视觉编码器（`perception_encoder`）接入**
-   - 将官方 INT4 仓库 shard 4 中的 50 层视觉塔（`int4_affine g=32` / `int8_symmetric g=32`）转换为 Vulkan 兼容格式，打通 `src/vision.cpp` 与 `shifter_serve` OpenAI `image_url` 多模态输入与图像前缀缓存。
-2. **超长上下文（32K–100K）KV Q4 vs Q8 专项回归与基准固化**
+1. **超长上下文（32K–100K）KV Q4 vs Q8 专项回归与基准固化**
    - 固化长上下文 PPL / NIAH 检索与代码/思考集 `spec/rnd` 自动化回归脚本。

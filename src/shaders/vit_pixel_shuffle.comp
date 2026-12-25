@@ -1,0 +1,25 @@
+#version 460
+// Muse ViT-G/14 un-permute + channel-outer 2x2 pixel-shuffle downsample:
+//   gather[o * 4 + s] = inv_perm[ds_perm[o * 4 + s]]
+//   out[o, c * 4 + s] = in[gather[o * 4 + s], c]   (s in 0..3, c in 0..D-1)
+// Grid = ((D + 255) / 256, nUnits), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t src, gather, dst;
+  uint D, nUnits;
+} p;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  uint o = gl_WorkGroupID.y;
+  if (c >= p.D || o >= p.nUnits) return;
+  U32 G = U32(p.gather + uint64_t(o) * 16ul);
+  uint i0 = G.v[0], i1 = G.v[1], i2 = G.v[2], i3 = G.v[3];
+  float v0 = F32(p.src + (uint64_t(i0) * p.D + c) * 4ul).v[0];
+  float v1 = F32(p.src + (uint64_t(i1) * p.D + c) * 4ul).v[0];
+  float v2 = F32(p.src + (uint64_t(i2) * p.D + c) * 4ul).v[0];
+  float v3 = F32(p.src + (uint64_t(i3) * p.D + c) * 4ul).v[0];
+  F4(p.dst + (uint64_t(o) * (p.D * 4u) + c * 4u) * 4ul).v[0] = vec4(v0, v1, v2, v3);
+}

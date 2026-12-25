@@ -48,9 +48,12 @@ private:
 
   void load_mmproj(const std::filesystem::path &path);
   void ensure_scratch(uint32_t nPatches);
+  void encode_muse_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t height,
+                          std::vector<float> &outEmbeddings);
 
   vk::Gpu &gpu_;
   bool verbose_ = false;
+  bool isMuse_ = false;
 
   uint32_t layers_ = 27;
   // Default 1 keeps each submission short enough for the amdgpu watchdog; 0 = a single submission.
@@ -61,6 +64,7 @@ private:
   uint32_t ff_ = 4304;
   uint32_t ffPad_ = 4320;
   uint32_t patchSize_ = 16;
+  uint32_t patchColsPad_ = 0;
   uint32_t spatialMerge_ = 2;
   uint32_t outHidden_ = 2048;
   uint32_t posGridSide_ = 48;
@@ -72,6 +76,7 @@ private:
   std::vector<float> posEmbCpu_; // [posGridSide_^2, hidden_] FP32
 
   vk::Buffer arena_;
+  std::vector<vk::Buffer> arenas_;
   std::map<std::string, Weight> w_;
 
   vk::Buffer scratch_;
