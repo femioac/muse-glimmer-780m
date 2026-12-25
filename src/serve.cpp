@@ -369,7 +369,36 @@ int serve_stdio(Model &m) {
         const auto specConf = spec_conf_thresholds();
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
-        if (m.dspark_enabled()) {
+        if (m.dflash2_enabled() &&
+            (sp.temperature > 0.f || sp.presence != 0.f || sp.repetition != 1.0f)) {
+          Dflash2Lattice lat;
+          m.dflash2_draft_lattice(tok0, K, lat);
+          const uint32_t topK = lat.topK;
+          uint32_t pred = 0u;
+          for (uint32_t pos = 0u; pos < lat.K; ++pos) {
+            std::span<const float> row(
+                lat.scores.data() + (uint64_t(pos) * topK + (pos == 0u ? 0u : pred)) * topK, topK);
+            std::span<const uint32_t> ids(lat.candIdx.data() + uint64_t(pos) * topK, topK);
+            auto allowD = allowAt(stAfter.back());
+            auto q = sample_dist(row, ids, sp, draftSeen, ptr(allowD));
+            if (q.items.empty())
+              break;
+            uint32_t dtok = draw_dist(q, rng);
+            pred = 0u;
+            for (uint32_t k = 0u; k < topK; ++k) {
+              if (ids[k] == dtok) {
+                pred = k;
+                break;
+              }
+            }
+            stAfter.push_back(after(stAfter.back(), dtok));
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            if (stop.count(dtok))
+              break;
+          }
+        } else if (m.dspark_enabled()) {
           auto props = m.dspark_draft_block(tok0, K);
           for (uint32_t dtok : props) {
             ToolGrammar::State next = stAfter.back();

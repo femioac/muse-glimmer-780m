@@ -373,6 +373,31 @@ class TestTimingsContract(unittest.TestCase):
             "draft_n_accepted": 9,
         })
 
+    def test_models_endpoint_includes_codex_reasoning_levels(self):
+        m = make_model()
+        m.name = "muse-glimmer-1.5-30b-shi4"
+        m.is_muse = True
+        m.default_thinking = None
+        h = Handler.__new__(Handler)
+        h.path = "/v1/models?client_version=0.1.0"
+        h.requestline = "GET /v1/models?client_version=0.1.0 HTTP/1.1"
+        h.request_version = "HTTP/1.1"
+        h.command = "GET"
+        h.client_address = ("127.0.0.1", 51000)
+        h.log_message = lambda *a: None
+        h.wfile = io.BytesIO()
+        h.model = m
+        h.do_GET()
+        body = json.loads(split_response(h.wfile.getvalue())[1])
+        self.assertEqual(body["data"][0]["id"], "muse-glimmer-1.5-30b-shi4")
+        self.assertEqual(body["data"][0]["max_model_len"], 4096)
+        cm = body["models"][0]
+        self.assertEqual(cm["slug"], "muse-glimmer-1.5-30b-shi4")
+        self.assertEqual(cm["default_reasoning_level"], "high")
+        self.assertEqual([x["effort"] for x in cm["supported_reasoning_levels"]],
+                         ["low", "medium", "high", "xhigh"])
+        self.assertEqual(cm["context_window"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

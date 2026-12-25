@@ -1112,6 +1112,15 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
+  if (dflash2_ && pos_ > 0) {
+    // DFlash-2 SWA-2048 ring KV (40 MiB) is overwritten by later tokens just like `state_`,
+    // so even state-only snapshots (saveKv=false) must preserve it for rollback/snap@N.
+    uint64_t dNeed = dflash2_->kv_snapshot_bytes();
+    if (sn.dsparkKv.size < dNeed) {
+      gpu_.free(sn.dsparkKv);
+      sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dflash2 kv");
+    }
+  }
   if (saveKv && pos_ > 0) {
     uint64_t need = uint64_t(nSlices) * sliceBytes;
     if (sn.kv.size < need) {
@@ -1123,12 +1132,6 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       if (sn.dsparkKv.size < dNeed) {
         gpu_.free(sn.dsparkKv);
         sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dspark kv");
-      }
-    } else if (dflash2_) {
-      uint64_t dNeed = dflash2_->kv_snapshot_bytes();
-      if (sn.dsparkKv.size < dNeed) {
-        gpu_.free(sn.dsparkKv);
-        sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dflash2 kv");
       }
     }
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1148,13 +1151,13 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  if (dflash2_ && pos_ > 0)
+    dflash2_->record_snapshot_kv(sn.dsparkKv);
   if (saveKv && pos_ > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
-    else if (dflash2_)
-      dflash2_->record_snapshot_kv(sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
       const uint64_t rawBytes = uint64_t(pos_) * 256u;
@@ -1206,13 +1209,13 @@ bool Model::restore(uint32_t slot) {
     std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  if (dflash2_ && sn.dsparkKv.buffer && sn.pos > 0)
+    dflash2_->record_restore_kv(sn.dsparkKv);
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
-    else if (dflash2_ && sn.dsparkKv.buffer)
-      dflash2_->record_restore_kv(sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
       const uint64_t rawBytes = uint64_t(sn.pos) * 256u;
@@ -1337,6 +1340,13 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
       std::filesystem::remove(tmp, ec);
       return false;
     }
+  } else if (dflash2_) {
+    uint64_t dfBytes = dflash2_->kv_snapshot_bytes();
+    if (sn.dsparkKv.size < dfBytes || !write_buf(sn.dsparkKv, dfBytes)) {
+      out.close();
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
   }
   if (isQwen4_ && qsaLayers_ > 0) {
     uint64_t rawBytes = uint64_t(qsaLayers_) * sn.pos * 256u;
@@ -1384,10 +1394,11 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   const auto &c = ck_.config();
   const uint32_t nSlices = kv_slice_count();
   const uint32_t needHidden = dspark_ ? (4u * c.hidden)
-                                      : ((mtpEnabled_ && !isInkling_)
+                                      : ((mtpEnabled_ && !isInkling_ && !isMuse_)
                                              ? (isQwen4_ ? (c.hcCount * c.hidden) : c.hidden)
                                              : 0u);
-  const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
+  const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos)
+                                   : (dflash2_ ? dflash2_->kv_snapshot_bytes() : 0ull);
   const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
   const uint64_t qsaPoolBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
   const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;

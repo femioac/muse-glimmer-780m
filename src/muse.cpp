@@ -547,6 +547,8 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
 
   const uint32_t total = uint32_t(ids.size());
   const uint32_t lps = std::max(1u, opt_.layersPerSubmit);
+  const uint32_t dflashSwa = dflash2_ ? dflash2_->config().swaWindow : 0u;
+  const uint32_t dflashKeepStart = (dflash2_ && total > dflashSwa) ? (total - dflashSwa) : 0u;
   timing_.clear();
 
   for (uint32_t off = 0u; off < total; off += opt_.chunk) {
@@ -558,8 +560,9 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
       rmsnorm_cpu_inplace(hEmb + uint64_t(t) * H, H, c.eps);
     }
 
-    const uint64_t tapBase = dflash2_ ? dflash2_->prefill_taps_addr() : 0ull;
-    const uint32_t tapStride = dflash2_ ? (dflash2_->num_taps() * H) : 0u;
+    const bool needDflash = dflash2_ && (off + Tn > dflashKeepStart);
+    const uint64_t tapBase = needDflash ? dflash2_->prefill_taps_addr() : 0ull;
+    const uint32_t tapStride = needDflash ? (dflash2_->num_taps() * H) : 0u;
 
     for (uint32_t l0 = 0u; l0 < c.layers; l0 += lps) {
       const uint32_t l1 = std::min(c.layers, l0 + lps);
@@ -581,8 +584,10 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
       emit_prefill_progress(off, Tn, total, l1, c.layers);
     }
 
-    if (dflash2_) {
-      dflash2_->store_context_kv(Tn, pos_, dflash2_->prefill_taps_addr(), true);
+    if (needDflash) {
+      const uint32_t skip = (off < dflashKeepStart) ? (dflashKeepStart - off) : 0u;
+      const uint64_t tapOff = uint64_t(skip) * tapStride * 4ull;
+      dflash2_->store_context_kv(Tn - skip, pos_ + skip, dflash2_->prefill_taps_addr() + tapOff, true);
     }
 
     if (lpTargets_) {
@@ -673,10 +678,15 @@ void Model::muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t kee
   lastLogits_ = finalLogits;
 }
 
-std::vector<uint32_t> Model::muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive) {
+std::vector<uint32_t> Model::muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive,
+                                              Dflash2Lattice *outLattice) {
   if (!dflash2_) throw sq::Error("dflash2 not initialized");
   return dflash2_->draft_block(
-      anchorTok, [this](uint32_t tok, float *dst) { embed_token(tok, dst); }, pos_, K, adaptive);
+      anchorTok, [this](uint32_t tok, float *dst) { embed_token(tok, dst); }, pos_, K, adaptive, outLattice);
+}
+
+void Model::dflash2_draft_lattice(uint32_t anchorTok, uint32_t K, Dflash2Lattice &out, bool adaptive) {
+  muse_draft_block(anchorTok, K, adaptive, &out);
 }
 
 } // namespace eng

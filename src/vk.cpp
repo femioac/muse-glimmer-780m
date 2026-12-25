@@ -16,7 +16,7 @@ void check(VkResult r, const char *what) {
 
 namespace {
 constexpr std::size_t stagingBytes = 64ull << 20;
-constexpr uint32_t maxTimestamps = 2048;
+constexpr uint32_t maxTimestamps = 8192;
 
 bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
   for (auto &e : all)
@@ -960,10 +960,16 @@ void Gpu::dispatch_indirect(const Pipeline &p, const void *push, const Buffer &b
 }
 
 void Gpu::write_ts(uint32_t index) {
+  if (index >= maxTimestamps)
+    return;
   vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps_, index);
 }
 
 std::vector<double> Gpu::read_ts(uint32_t count) {
+  if (count > maxTimestamps)
+    count = maxTimestamps;
+  if (count == 0)
+    return {};
   std::vector<uint64_t> raw(count);
   check(vkGetQueryPoolResults(device_, timestamps_, 0, count, count * 8, raw.data(), 8,
                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),

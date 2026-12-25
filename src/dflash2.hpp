@@ -36,6 +36,13 @@ struct Dflash2Config {
   std::vector<uint32_t> targetLayerIds; // 0-indexed target layers whose outputs are tapped
 };
 
+struct Dflash2Lattice {
+  uint32_t K = 0;
+  uint32_t topK = 16;
+  std::vector<uint32_t> candIdx; // [K * topK]
+  std::vector<float> scores;     // [K * topK * topK]
+};
+
 class Dflash2Engine {
 public:
   Dflash2Engine(const std::filesystem::path &ggufPath, const std::filesystem::path &spvDir,
@@ -60,7 +67,8 @@ public:
   // `embedRawFn(tok, dst)` writes raw (un-normalized) target embedding [hidden] FP32.
   std::vector<uint32_t> draft_block(uint32_t anchorTok,
                                     const std::function<void(uint32_t, float *)> &embedRawFn,
-                                    uint32_t pos0, uint32_t K, bool adaptive = true);
+                                    uint32_t pos0, uint32_t K, bool adaptive = true,
+                                    Dflash2Lattice *outLattice = nullptr);
 
   uint64_t kv_snapshot_bytes() const { return kvCache_.size; }
   void record_snapshot_kv(const vk::Buffer &dst) const;
@@ -100,6 +108,8 @@ private:
   std::map<std::string, double> lastTiming_;
   uint64_t targetLmCoreAddr_ = 0;
   uint64_t targetLmScaleAddr_ = 0;
+  float targetLogitScale_ = 1.0f;
+  float targetLogitSoftcap_ = 0.0f;
 
   std::map<std::string, vk::Pipeline> pipe_;
   std::vector<vk::Buffer> arenas_;

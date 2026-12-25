@@ -17,6 +17,7 @@ PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+too
 MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
 PIN_MIN_TOKENS = 256   # ignore tiny background prompts (e.g. title generation)
 PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
+PIN_MAX_BYTES = 1024 * 1024 * 1024 # 1 GiB cap when kv_pos_bytes is known (e.g. Muse Q8 ~150K pos)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
@@ -520,6 +521,11 @@ class Engine:
             except OSError:
                 pass
 
+    def _pin_max_tokens(self):
+        if self.kv_pos_bytes > 0:
+            return max(PIN_MAX_TOKENS, PIN_MAX_BYTES // self.kv_pos_bytes)
+        return PIN_MAX_TOKENS
+
     def _choose_pin_slot(self):
         for slot in range(PIN_SLOTS):
             if slot not in self.pinned:
@@ -602,7 +608,7 @@ class Engine:
                     continue
                 toks = meta["tokens"]
                 pos = len(toks)
-                if not (PIN_MIN_TOKENS <= pos <= PIN_MAX_TOKENS and pos < self.capacity):
+                if not (PIN_MIN_TOKENS <= pos <= self._pin_max_tokens() and pos < self.capacity):
                     continue
                 if prefix_key(self.model_fp, toks) != key:
                     continue
@@ -901,7 +907,7 @@ class Engine:
 
         checkpoints = {}
         if sys_split and done < sys_split < len(prompt) and not crosses_image(sys_split):
-            if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
+            if PIN_MIN_TOKENS <= sys_split <= self._pin_max_tokens():
                 checkpoints[sys_split] = "pin"
             elif sys_split >= 64:
                 checkpoints[sys_split] = "active_sys"
@@ -1044,7 +1050,7 @@ class Engine:
         gen = self.generation
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
-        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+        if 0 < len(self.tokens) <= self._pin_max_tokens():
             saved_live = bool(self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"))
         try:
             self.call(op="reset")
@@ -1088,6 +1094,22 @@ class Engine:
                     self.tokens = []
                     self.active = {}
 
+    def _emit_decode_progress(self, emitted, t0, last_t, last_n, rounds, accepted, drafted):
+        now = time.monotonic()
+        dt = now - last_t
+        if dt < 0.95:
+            return last_t, last_n
+        elapsed = max(1e-3, now - t0)
+        cur_tok_s = (emitted - last_n) / max(1e-3, dt)
+        avg_tok_s = emitted / elapsed
+        spec = (f", spec {emitted / rounds:.2f}/rnd ({accepted}/{drafted})"
+                if rounds and drafted else "")
+        sys.stderr.write(
+            f"decode: {emitted} tokens ({cur_tok_s:.1f} tok/s, avg {avg_tok_s:.1f} tok/s, {elapsed:.1f}s{spec})\n"
+        )
+        sys.stderr.flush()
+        return now, emitted
+
     def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
                  budget_active=None, budget_left=None, grammar=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
@@ -1108,6 +1130,8 @@ class Engine:
         self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
+        t0 = time.monotonic()
+        last_log_t, last_log_n = t0, 0
 
         def spec_round(cap):
             nonlocal rounds, accepted, drafted
@@ -1132,6 +1156,8 @@ class Engine:
                         yield tok, c
                         if not c:
                             return
+                    last_log_t, last_log_n = self._emit_decode_progress(
+                        emitted, t0, last_log_t, last_log_n, rounds, accepted, drafted)
                 else:
                     msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
                     if msg["consumed"]:
@@ -1140,6 +1166,8 @@ class Engine:
                     yield msg["tok"], msg["consumed"]
                     if not msg["consumed"]:
                         return
+                    last_log_t, last_log_n = self._emit_decode_progress(
+                        emitted, t0, last_log_t, last_log_n, rounds, accepted, drafted)
                 if budget_active is not None and not budget_active():
                     break
         if use_spec:
@@ -1149,6 +1177,8 @@ class Engine:
                     yield (tok, c) if reasoning_budget is not None else tok
                     if not c:
                         return
+                last_log_t, last_log_n = self._emit_decode_progress(
+                    emitted, t0, last_log_t, last_log_n, rounds, accepted, drafted)
         else:
             while emitted < max_tokens:
                 msg = self.call(op="next")
@@ -1159,3 +1189,5 @@ class Engine:
                 yield item
                 if not msg["consumed"]:
                     return
+                last_log_t, last_log_n = self._emit_decode_progress(
+                    emitted, t0, last_log_t, last_log_n, rounds, accepted, drafted)

@@ -88,7 +88,8 @@ Dflash2Engine::Dflash2Engine(const std::filesystem::path &ggufPath, const std::f
                              vk::Gpu &gpu, uint64_t targetLmCoreAddr, uint64_t targetLmScaleAddr,
                              float targetLogitScale, float targetLogitSoftcap, uint32_t maxPrefillChunk,
                              bool verbose)
-    : gpu_(gpu), targetLmCoreAddr_(targetLmCoreAddr), targetLmScaleAddr_(targetLmScaleAddr) {
+    : gpu_(gpu), targetLmCoreAddr_(targetLmCoreAddr), targetLmScaleAddr_(targetLmScaleAddr),
+      targetLogitScale_(targetLogitScale), targetLogitSoftcap_(targetLogitSoftcap) {
   int fd = ::open(ggufPath.c_str(), O_RDONLY);
   if (fd < 0) throw sq::Error("cannot open DFlash2 draft: " + ggufPath.string());
   struct stat st {};
@@ -397,7 +398,8 @@ void Dflash2Engine::record_restore_kv(const vk::Buffer &src) {
 
 std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
                                                  const std::function<void(uint32_t, float *)> &embedRawFn,
-                                                 uint32_t pos0, uint32_t K, bool /*adaptive*/) {
+                                                 uint32_t pos0, uint32_t K, bool /*adaptive*/,
+                                                 Dflash2Lattice *outLattice) {
   K = std::min(K, cfg_.blockSize - 1u);
   const uint32_t T = 1u + K;
   const uint32_t H = cfg_.hidden;
@@ -554,6 +556,13 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
   const uint32_t topK = cfg_.selectorTopK;
   const uint32_t *candIdx = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(hostIo_.map) + ioCandIdxOff_);
   const float *scores = reinterpret_cast<const float *>(static_cast<const uint8_t *>(hostIo_.map) + ioScoresOff_);
+
+  if (outLattice) {
+    outLattice->K = K;
+    outLattice->topK = topK;
+    outLattice->candIdx.assign(candIdx, candIdx + uint64_t(K) * topK);
+    outLattice->scores.assign(scores, scores + uint64_t(K) * topK * topK);
+  }
 
   std::vector<uint32_t> draft;
   draft.reserve(K);

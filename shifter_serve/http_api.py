@@ -69,6 +69,68 @@ def api_path(path):
     return p
 
 
+_REASONING_PRESETS = {
+    "none": {"effort": "none", "description": "Disable reasoning"},
+    "low": {"effort": "low", "description": "Fast responses with lighter reasoning"},
+    "medium": {"effort": "medium", "description": "Balances speed and reasoning depth"},
+    "high": {"effort": "high", "description": "Greater reasoning depth for complex tasks"},
+    "xhigh": {"effort": "xhigh", "description": "Maximum reasoning depth"},
+}
+
+
+def _model_reasoning_info(model):
+    thinking_off = getattr(model, "default_thinking", None) is False
+    if getattr(model, "is_muse", False):
+        efforts = ("low", "medium", "high", "xhigh")
+        default = "low" if thinking_off else "high"
+    elif getattr(model, "is_qwen4", False):
+        efforts = ("none", "low", "high", "xhigh")
+        default = "none" if thinking_off else "high"
+    elif getattr(model, "is_inkling", False):
+        efforts = ("none", "low", "medium", "high", "xhigh")
+        default = "none" if thinking_off else "high"
+    else:
+        efforts = ("none", "high")
+        default = "none" if thinking_off else "high"
+    return default, [dict(_REASONING_PRESETS[e]) for e in efforts]
+
+
+def model_list_payload(model):
+    cap = model.engine.capacity
+    default_effort, levels = _model_reasoning_info(model)
+    modalities = ["text", "image"] if getattr(model.engine, "vision", False) else ["text"]
+    codex_entry = {
+        "slug": model.name,
+        "display_name": model.name,
+        "description": f"Local {model.name} served by shifter-780m",
+        "default_reasoning_level": default_effort,
+        "supported_reasoning_levels": levels,
+        "shell_type": "default",
+        "visibility": "list",
+        "supported_in_api": True,
+        "priority": 0,
+        "context_window": cap,
+        "max_context_window": cap,
+        "input_modalities": modalities,
+        "supports_reasoning_summaries": True,
+        "supports_parallel_tool_calls": True,
+        "support_verbosity": False,
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+    }
+    openai_entry = {
+        "id": model.name,
+        "object": "model",
+        "owned_by": "local",
+        "max_model_len": cap,
+        "context_window": cap,
+        "default_reasoning_level": default_effort,
+        "supported_reasoning_levels": levels,
+        "supports_reasoning_summaries": True,
+        "input_modalities": modalities,
+    }
+    return {"object": "list", "data": [openai_entry], "models": [codex_entry]}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
@@ -114,11 +176,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if api_path(self.path) == "/v1/models":
-            # max_model_len (as vLLM gives it): the longest conversation the
-            # server takes, its --capacity, so a client can size its own limit.
-            self.send_json(200, {"object": "list", "data": [
-                {"id": self.model.name, "object": "model", "owned_by": "local",
-                 "max_model_len": self.model.engine.capacity}]})
+            self.send_json(200, model_list_payload(self.model))
         elif api_path(self.path) in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         else:

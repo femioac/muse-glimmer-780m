@@ -94,6 +94,8 @@ public:
   std::vector<uint32_t> dspark_draft_block(uint32_t anchorTok, uint32_t K,
                                            std::vector<std::vector<float>> *outLogits = nullptr,
                                            bool adaptive = true);
+  void dflash2_draft_lattice(uint32_t anchorTok, uint32_t K, Dflash2Lattice &out,
+                             bool adaptive = true);
   // Run one MTP draft step at MTP position `mtpPos` given `token` and hidden
   // state (either `useChainHidden == false` -> main model's last hidden state,
   // or `true` -> previous MTP step's output hidden state). Writes draft logits
@@ -271,7 +273,8 @@ private:
                            std::vector<std::vector<float>> &outLogits);
   void muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits);
-  std::vector<uint32_t> muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive);
+  std::vector<uint32_t> muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive,
+                                         Dflash2Lattice *outLattice = nullptr);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
