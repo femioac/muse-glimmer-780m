@@ -18,6 +18,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint CODEC = 4;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint A8_REC_STRIDE = 4608;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles;
@@ -227,7 +228,7 @@ void main() {
   if (tid < TM) {
     uint rec = base + t0 + min(tid, nt - 1);
     tokRec[tid] = rec;
-    uint64_t a8 = p.a8 + uint64_t(rec) * 4608;
+    uint64_t a8 = p.a8 + uint64_t(rec) * A8_REC_STRIDE;
     tokScale[tid] = F32(a8).v[0];
     tokNo[tid] = U32(a8).v[1];
   }
@@ -246,8 +247,8 @@ void main() {
   uint64_t shiCBase = p.corr + wrow * (p.K / 16u) + wb * 2u;
   // Coalesced A8 loading: 4 lanes load one contiguous 64B cache line per token (2 tokens/thread).
   uint lr = tid >> 2, lq = tid & 3u;
-  uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * 4608 + A8_CODES + lq * 16;
-  uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 64]) * 4608 + A8_CODES + lq * 16;
+  uint64_t abase0 = p.a8 + uint64_t(tokRec[lr]) * A8_REC_STRIDE + A8_CODES + lq * 16;
+  uint64_t abase1 = p.a8 + uint64_t(tokRec[lr + 64]) * A8_REC_STRIDE + A8_CODES + lq * 16;
   bool needHi = nt > 64u;
 
   uint rw[8];
@@ -359,7 +360,7 @@ void main() {
       uint maxNo = subgroupMax(no);
       float spA = 0.0, spB = 0.0;
       if (maxNo != 0u) {
-        uint64_t a8 = p.a8 + uint64_t(rec) * 4608u;
+        uint64_t a8 = p.a8 + uint64_t(rec) * A8_REC_STRIDE;
         for (uint q0 = 0; q0 < maxNo; q0 += 16u) {
           bool qIn = tOk && (q0 + col < no);
           uint myCol = qIn ? U32(a8 + (2u + q0 + col) * 4u).v[0] : 0u;

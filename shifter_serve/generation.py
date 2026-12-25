@@ -46,6 +46,7 @@ from .prompt import (
 from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
+MUSE_EOS = (200008, 200001)     # <|eot|>, <|end_of_text|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
 # The following helps AI agents split the thinking block from the answer. The
 # close tag is recognised only at a line boundary (start of the buffer, start of
@@ -68,6 +69,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    is_muse = False
 
     def __init__(self, args):
         g = None
@@ -77,7 +79,8 @@ class Model:
             mtype = str(cfg.get("model_type", "")).lower()
             self.is_inkling = False
             self.is_qwen4 = ("qwen4" in mtype)
-            self.eos = QWEN_EOS
+            self.is_muse = ("muse_glimmer" in mtype)
+            self.eos = MUSE_EOS if self.is_muse else QWEN_EOS
             from tokenizers import Tokenizer
             tok_path = os.path.join(args.model, "tokenizer.json")
             if not os.path.isfile(tok_path):
@@ -94,15 +97,25 @@ class Model:
         else:
             g = sqref.Gguf(args.model)
             arch = g.meta.get("general.architecture", "")
+            profile = g.meta.get("shifter.profile", "")
             self.is_inkling = (arch == "inkling2_loop")
             self.is_qwen4 = (arch == "qwen4exp")
-            self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
+            self.is_muse = (profile == "muse-glimmer-mapped-sq" or arch == "muse-glimmer")
+            self.eos = INKLING_EOS if self.is_inkling else (MUSE_EOS if self.is_muse else QWEN_EOS)
             self.tok = _load_tokenizer(g, args.model)
+            sidecar_jinja = os.path.join(os.path.dirname(os.path.abspath(args.model)), "chat_template.jinja")
             if "resources.text.chat_template.jinja" in g.table:
                 tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
+            elif os.path.isfile(sidecar_jinja):
+                with open(sidecar_jinja, "r", encoding="utf-8") as f:
+                    tmpl_src = f.read()
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
-            default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+            default_name = (
+                "muse-glimmer-1.5-30b-shi4" if self.is_muse else
+                ("inkling-2-mini" if self.is_inkling else
+                 ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4"))
+            )
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
@@ -113,6 +126,7 @@ class Model:
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = raise_exception
+        env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
         env.filters["tojson"] = _tojson
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
@@ -122,8 +136,13 @@ class Model:
             raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
-        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
-        mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
+        draft = args.draft
+        if not draft and self.is_muse:
+            cand = os.path.join(os.path.dirname(os.path.abspath(args.model)), "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf")
+            if os.path.isfile(cand):
+                draft = cand
+        spec_k = ((15 if self.is_muse else 7) if draft else 3) if args.spec_k is None else args.spec_k
+        mtp_vocab = (0 if draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
         if mmproj.lower() in ("none", "off", "false"):
             mmproj = ""
@@ -151,7 +170,7 @@ class Model:
         self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
-                             draft=args.draft, engram=args.engram, mmproj=mmproj,
+                             draft=draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              kv_budget=getattr(args, "kv_budget", 0),
@@ -224,6 +243,22 @@ class Model:
             effort = body.get("reasoning_effort")
         if effort is None and isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort")
+
+        if getattr(self, "is_muse", False):
+            re_eff = effort
+            if re_eff is None:
+                if kwargs.get("enable_thinking") is not None:
+                    re_eff = "high" if as_bool(kwargs["enable_thinking"], "enable_thinking") else "low"
+                elif body.get("enable_thinking") is not None:
+                    re_eff = "high" if as_bool(body["enable_thinking"], "enable_thinking") else "low"
+                elif ephemeral or self.default_thinking is False:
+                    re_eff = "low"
+                else:
+                    re_eff = "high"
+            norm = str(re_eff).strip().lower()
+            if norm not in ("low", "medium", "high", "xhigh"):
+                norm = "low" if norm in ("none", "off", "false", "0", "minimal") else "high"
+            return {"bos_token": "<|begin_of_text|>", "reasoning_effort": norm}
 
         if self.is_inkling:
             preserve = kwargs.get("preserve_thinking")
@@ -831,7 +866,10 @@ class Model:
                     messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
                     tools=tools, add_generation_prompt=False, **kwargs,
                 )
-                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+                marker = (
+                    "<|start|>user<|message|>" if getattr(self, "is_muse", False) else
+                    ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n")
+                ) + sentinel
                 idx = probe.rfind(marker)
                 if idx > 0:
                     s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
@@ -881,7 +919,7 @@ class Model:
         active, consumed samples are charged and the close token is forced at zero.
         stats_out, when given, receives the completed run's counters once under the lock."""
         if skip_special_tokens is None:
-            skip_special_tokens = not (self.is_inkling or self.is_qwen4)
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4 or getattr(self, "is_muse", False))
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)

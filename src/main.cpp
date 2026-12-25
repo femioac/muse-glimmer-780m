@@ -289,7 +289,8 @@ int main(int argc, char **argv) try {
     };
     uint32_t cur = argmax(m.current_logits());
     if (m.dspark_enabled()) {
-      const uint32_t K = m.spec_k() ? std::min(7u, m.spec_k()) : 7u;
+      const uint32_t maxD = m.max_verify() - 1u;
+      const uint32_t K = m.spec_k() ? std::min(maxD, m.spec_k()) : maxD;
       std::vector<uint32_t> mainToks{cur};
       std::vector<std::vector<uint32_t>> props(ngen);
       double msTot = 0;

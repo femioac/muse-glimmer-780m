@@ -1,0 +1,123 @@
+#version 460
+// Optimized Narrow-M (TM=16, TN=64, KS=128) RDNA3 INT8 WMMA GEMM for int8-channel-v1 (lm_head, conv_proj).
+// 128 threads (4 waves), 8 adjacent lanes load 128B (2 full 64B cache lines) per row, 4 rows/thread -> max DRAM BW!
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+layout(constant_id = 1) const uint A8_REC_STRIDE = 7168;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, y;
+  uint K, rows, rowBase, T, ldy, yCol;
+} p;
+
+const uint TN = 64u, TM = 16u, KS = 128u, KP2 = KS / 8u + 1u;
+shared uvec2 Wp[TN * KP2]; // 8,704 B
+shared uvec2 Ap[TM * KP2]; // 2,176 B
+shared float tokScale[TM];
+shared uint tokNo[TM];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+  if (t0 >= p.T) return;
+  uint nt = min(TM, p.T - t0);
+
+  if (tid < TM) {
+    uint rec = t0 + min(tid, nt - 1u);
+    uint64_t a8 = p.a8 + uint64_t(rec) * A8_REC_STRIDE;
+    tokScale[tid] = F32(a8).v[0];
+    tokNo[tid] = U32(a8).v[1];
+  }
+  barrier();
+
+  coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+      coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  // 8 adjacent lanes load 128B (2 full 64B cache lines) of 1 row; 128 threads = 16 rows x 4 passes = 64 rows!
+  uint lr = tid >> 3u, lq = tid & 7u;
+  uint64_t wb0 = p.w + (uint64_t(p.rowBase) + min(n0 + lr +  0u, p.rows - 1u)) * p.K + lq * 16u;
+  uint64_t wb1 = p.w + (uint64_t(p.rowBase) + min(n0 + lr + 16u, p.rows - 1u)) * p.K + lq * 16u;
+  uint64_t wb2 = p.w + (uint64_t(p.rowBase) + min(n0 + lr + 32u, p.rows - 1u)) * p.K + lq * 16u;
+  uint64_t wb3 = p.w + (uint64_t(p.rowBase) + min(n0 + lr + 48u, p.rows - 1u)) * p.K + lq * 16u;
+  uint64_t abase = p.a8 + uint64_t(t0 + min(lr, nt - 1u)) * A8_REC_STRIDE + A8_CODES + lq * 16u;
+
+  uvec4 nw0 = V4(wb0).v[0], nw1 = V4(wb1).v[0], nw2 = V4(wb2).v[0], nw3 = V4(wb3).v[0];
+  uvec4 na = V4(abase).v[0];
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    barrier();
+    Wp[(lr +  0u) * KP2 + lq * 2u + 0u] = nw0.xy; Wp[(lr +  0u) * KP2 + lq * 2u + 1u] = nw0.zw;
+    Wp[(lr + 16u) * KP2 + lq * 2u + 0u] = nw1.xy; Wp[(lr + 16u) * KP2 + lq * 2u + 1u] = nw1.zw;
+    Wp[(lr + 32u) * KP2 + lq * 2u + 0u] = nw2.xy; Wp[(lr + 32u) * KP2 + lq * 2u + 1u] = nw2.zw;
+    Wp[(lr + 48u) * KP2 + lq * 2u + 0u] = nw3.xy; Wp[(lr + 48u) * KP2 + lq * 2u + 1u] = nw3.zw;
+    Ap[lr * KP2 + lq * 2u + 0u] = na.xy;
+    Ap[lr * KP2 + lq * 2u + 1u] = na.zw;
+    barrier();
+
+    uint kn = min(k0 + KS, p.K - KS);
+    nw0 = V4(wb0 + kn).v[0]; nw1 = V4(wb1 + kn).v[0]; nw2 = V4(wb2 + kn).v[0]; nw3 = V4(wb3 + kn).v[0];
+    na = V4(abase + kn).v[0];
+
+    [[unroll]] for (uint kk = 0u; kk < KS; kk += 16u) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+      coopMatLoad(a, Ap, kk / 8u, KP2, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, Wp, (sg * 16u) * KP2 + kk / 8u, KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(a, b, acc);
+    }
+  }
+  barrier();
+
+  uint col = lane & 15u;
+  uint halfBase = lane & 16u;
+  uint nA = sg * 16u + col;
+  bool okA = n0 + nA < p.rows;
+  uint64_t rA = uint64_t(p.rowBase) + n0 + nA;
+  float soA = okA ? bf16_at(p.scaleOut, uint(rA)) : 0.0;
+
+  coopMatStore(acc, Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+  for (uint e = lane; e < 256u; e += 32u) {
+    uint t = e >> 4u;
+    bool tOk = t < nt;
+    uint no = tOk ? tokNo[t] : 0u;
+    uint maxNo = subgroupMax(no);
+    float spA = 0.0;
+    if (maxNo != 0u) {
+      uint64_t a8 = p.a8 + uint64_t(t0 + t) * A8_REC_STRIDE;
+      for (uint q0 = 0u; q0 < maxNo; q0 += 16u) {
+        bool qIn = tOk && (q0 + col < no);
+        uint myCol = qIn ? U32(a8 + (2u + q0 + col) * 4u).v[0] : 0u;
+        float myVl = qIn ? F32(a8 + (34u + q0 + col) * 4u).v[0] : 0.0;
+        uint qEnd = min(16u, maxNo - q0);
+        for (uint q = 0u; q < qEnd; ++q) {
+          if (tOk && q0 + q < no) {
+            uint c = subgroupShuffle(myCol, halfBase + q);
+            float vl = subgroupShuffle(myVl, halfBase + q);
+            if (okA) spA = fma(float(I8(p.w + rA * p.K + c).v[0]), vl, spA);
+          }
+        }
+      }
+    }
+    float sc = tOk ? tokScale[t] : 0.0;
+    uvec2 pairA = Wp[sg * 128u + (e >> 1u)];
+    int cA = int((e & 1u) == 0u ? pairA.x : pairA.y);
+    float vA = (tOk && okA) ? (float(cA) * sc + spA) * soA : 0.0;
+    if (OUT_FP16 == 0u) {
+      if (tOk && okA) F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
+    } else {
+      float c0 = clamp(vA, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
+      if ((lane & 1u) == 0u && tOk && okA)
+        U32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
+    }
+  }
+}

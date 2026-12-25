@@ -63,9 +63,11 @@ struct Config {
   uint32_t hidden = 0, layers = 0, heads = 0, kvHeads = 0, headDim = 0, rotaryDim = 0;
   uint32_t linKeyHeads = 0, linValueHeads = 0, linKeyDim = 0, linValueDim = 0, convKernel = 0;
   uint32_t experts = 0, topK = 0, expertFf = 0, sharedFf = 0, vocab = 0, unpaddedVocab = 0;
+  uint32_t intermediate = 0;
   uint32_t swaWindow = 0, dRel = 0, relExtent = 0, attnResBlock = 0, logScaleFloor = 0;
   uint32_t loopStart = 0, loopEnd = 0, loopPasses = 0, loopGateRank = 0;
-  float eps = 0, ropeTheta = 0, qkClip = 0, relClip = 0, logScaleAlpha = 0;
+  float eps = 0, postNormEps = 1e-8f, ropeTheta = 0, qkClip = 0, relClip = 0, logScaleAlpha = 0;
+  float qkScale = 1.0f, logitScale = 1.0f;
   float situBeta = 0, situLinearBeta = 0, routeScale = 1.0f, logitSoftcap = 0;
   std::vector<bool> fullAttention; // per layer
   std::vector<bool> isSwa;         // per layer (Inkling 2)

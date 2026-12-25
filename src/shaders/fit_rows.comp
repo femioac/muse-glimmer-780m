@@ -6,7 +6,6 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P { uint64_t w, ci, q, r, co, loss; uint N, K, rowOffset; } p;
-shared float tg[4096], xs[4096], cs[4096];
 shared float red[8];
 
 float bf16_round(float x) {
@@ -51,41 +50,45 @@ void main() {
   float peak = 0, nz = 0;
   for (uint k = tid; k < K; k += 256) {
     float t = W.v[k], c = CI.v[k];
-    tg[k] = t;
-    cs[k] = c;
-    float x = t / c;
-    xs[k] = x;
-    peak = max(peak, abs(x));
+    peak = max(peak, abs(t / c));
     nz = max(nz, abs(t));
   }
   peak = max(block_max(peak), 1e-30);
   bool anyNonzero = block_max(nz) != 0.0;
+  if (!anyNonzero) {
+    for (uint g = tid; g < G; g += 256) {
+      U32(p.q + (uint64_t(row) * G + g) * 4).v[0] = 0u;
+      I8(p.r + uint64_t(row) * G + g).v[0] = int8_t(0);
+    }
+    if (tid == 0) {
+      F32(p.co).v[row] = 1.0;
+      F32(p.loss).v[row] = 0.0;
+    }
+    return;
+  }
 
-  uint bestQ[2] = uint[2](0u, 0u);
-  int bestR[2] = int[2](0, 0);
   float bestScale = 1.0, bestRow = 1.0 / 0.0;
   for (uint c = 0; c < 13; ++c) {
     float scale = bf16_round(max(peak * ((1.0 - 0.04 * float(c)) / 128.0), 1e-30));
     float rowPart = 0;
-    uint candQ[2] = uint[2](0u, 0u);
-    int candR[2] = int[2](0, 0);
-    for (uint gi = 0; gi < 2; ++gi) {
-      uint g = tid + gi * 256;
-      if (g >= G) break;
+    for (uint g = tid; g < G; g += 256) {
+      float tg[8], cs[8], zs[8];
+      for (uint e = 0; e < 8; ++e) {
+        uint k = g * 8 + e;
+        tg[e] = W.v[k];
+        cs[e] = CI.v[k];
+        zs[e] = (tg[e] / cs[e]) / scale;
+      }
       float bestG = 1.0 / 0.0;
       for (int r = -8; r <= 7; ++r) {
         float l = 0;
-        uint codes = 0;
         for (uint e = 0; e < 8; ++e) {
-          uint k = g * 8 + e;
-          float z = xs[k] / scale;
           int q;
-          int pv = nearest(z, r, q);
-          float d = tg[k] - float(pv) * scale * cs[k];
+          int pv = nearest(zs[e], r, q);
+          float d = tg[e] - float(pv) * scale * cs[e];
           l += d * d;
-          codes |= (uint(q) & 15u) << (4 * e);
         }
-        if (l < bestG) { bestG = l; candQ[gi] = codes; candR[gi] = r; }
+        if (l < bestG) bestG = l;
       }
       rowPart += bestG;
     }
@@ -93,16 +96,34 @@ void main() {
     if (rowLoss < bestRow) {
       bestRow = rowLoss;
       bestScale = scale;
-      bestQ = candQ;
-      bestR = candR;
     }
   }
-  if (!anyNonzero) { bestQ = uint[2](0u, 0u); bestR = int[2](0, 0); bestScale = 1.0; bestRow = 0.0; }
-  for (uint gi = 0; gi < 2; ++gi) {
-    uint g = tid + gi * 256;
-    if (g >= G) break;
-    U32(p.q + (uint64_t(row) * G + g) * 4).v[0] = bestQ[gi];
-    I8(p.r + uint64_t(row) * G + g).v[0] = int8_t(bestR[gi]);
+
+  for (uint g = tid; g < G; g += 256) {
+    float tg[8], cs[8], zs[8];
+    for (uint e = 0; e < 8; ++e) {
+      uint k = g * 8 + e;
+      tg[e] = W.v[k];
+      cs[e] = CI.v[k];
+      zs[e] = (tg[e] / cs[e]) / bestScale;
+    }
+    float bestG = 1.0 / 0.0;
+    uint bestCodes = 0u;
+    int bestR = 0;
+    for (int r = -8; r <= 7; ++r) {
+      float l = 0;
+      uint codes = 0;
+      for (uint e = 0; e < 8; ++e) {
+        int q;
+        int pv = nearest(zs[e], r, q);
+        float d = tg[e] - float(pv) * bestScale * cs[e];
+        l += d * d;
+        codes |= (uint(q) & 15u) << (4 * e);
+      }
+      if (l < bestG) { bestG = l; bestCodes = codes; bestR = r; }
+    }
+    U32(p.q + (uint64_t(row) * G + g) * 4).v[0] = bestCodes;
+    I8(p.r + uint64_t(row) * G + g).v[0] = int8_t(bestR);
   }
   if (tid == 0) {
     F32(p.co).v[row] = bestScale;

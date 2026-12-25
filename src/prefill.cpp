@@ -526,6 +526,10 @@ void Model::prefill_multimodal(const std::vector<uint32_t> &ids,
 
 // Consume `ids` from position(); the logits of the last one become current.
 void Model::prefill(const std::vector<uint32_t> &ids) {
+  if (isMuse_) {
+    muse_prefill(ids);
+    return;
+  }
   if (isInkling_) {
     inkling_prefill(ids);
     return;

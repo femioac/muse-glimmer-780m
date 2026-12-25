@@ -65,6 +65,15 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  isMuse_ = (c.modelType == "muse_glimmer_text");
+  if (isMuse_) {
+    if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
+      auto cand = gguf.parent_path() / "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf";
+      if (std::filesystem::exists(cand)) opt_.draft = cand;
+    }
+    muse_init(spv);
+    return;
+  }
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
@@ -869,6 +878,8 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
 
 uint32_t Model::kv_slice_count() const {
   const auto &c = ck_.config();
+  if (isMuse_)
+    return museGlobalLayers_ * 2 * c.kvHeads;
   if (isInkling_)
     return inkSlots_ * 2 * c.kvHeads;
   uint32_t attnLayers = 0;
@@ -1113,6 +1124,12 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         gpu_.free(sn.dsparkKv);
         sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dspark kv");
       }
+    } else if (dflash2_) {
+      uint64_t dNeed = dflash2_->kv_snapshot_bytes();
+      if (sn.dsparkKv.size < dNeed) {
+        gpu_.free(sn.dsparkKv);
+        sn.dsparkKv = gpu_.alloc(dNeed, "snapshot dflash2 kv");
+      }
     }
     if (isQwen4_ && qsaLayers_ > 0) {
       uint64_t rNeed = uint64_t(qsaLayers_) * pos_ * 256u;
@@ -1136,6 +1153,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
+    else if (dflash2_)
+      dflash2_->record_snapshot_kv(sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
       const uint64_t rawBytes = uint64_t(pos_) * 256u;
@@ -1148,7 +1167,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       }
     }
   }
-  if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
+  if (mtpEnabled_ && !isInkling_ && !isMuse_ && pos_ > 0) {
     gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, uint64_t(hidElems) * 4u);
     gpu_.host_barrier();
   }
@@ -1163,7 +1182,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   sn.logits = lastLogits_;
   if (dspark_ && pos_ > 0) {
     dspark_->save_last_taps(sn.lastHidden);
-  } else if (mtpEnabled_ && pos_ > 0 && !isInkling_) {
+  } else if (mtpEnabled_ && pos_ > 0 && !isInkling_ && !isMuse_) {
     sn.lastHidden.resize(hidElems);
     std::memcpy(sn.lastHidden.data(), io_.map, uint64_t(hidElems) * 4u);
   } else {
@@ -1183,7 +1202,7 @@ bool Model::restore(uint32_t slot) {
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   if (sn.hasKv && sn.pos > 0)
     ensure_kv(sn.pos);
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && !isMuse_ && sn.lastHidden.size() == hidElems)
     std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
@@ -1192,6 +1211,8 @@ bool Model::restore(uint32_t slot) {
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
+    else if (dflash2_ && sn.dsparkKv.buffer)
+      dflash2_->record_restore_kv(sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
       const uint64_t rawBytes = uint64_t(sn.pos) * 256u;
@@ -1204,7 +1225,7 @@ bool Model::restore(uint32_t slot) {
       }
     }
   }
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+  if (!dspark_ && mtpEnabled_ && !isInkling_ && !isMuse_ && sn.lastHidden.size() == hidElems)
     gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], uint64_t(hidElems) * 4u);
   gpu_.submit_wait();
   if (dspark_ && !sn.lastHidden.empty())
@@ -1458,6 +1479,8 @@ void Model::U32Set(uint32_t expert) {
 }
 
 std::vector<float> Model::step(uint32_t token, int stopAfter) {
+  if (isMuse_)
+    return muse_step(token, stopAfter);
   if (isInkling_)
     return inkling_step(token, stopAfter);
   if (isQwen4_)

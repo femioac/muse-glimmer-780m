@@ -1,0 +1,81 @@
+#version 460
+// Muse-Glimmer attention prep (hd = 128, nh = 32, nkv = 2):
+// Input x [T, 8704] (F32 or FP16): Q[0..4096), K[4096..4352), V[4352..4608), Gate[4608..8704).
+// Applies scaleless QK-RMSNorm (eps), multiplies Q by qkScale (3.87), optional NEOX RoPE (SWA layers),
+// and stores Q to qh [T, nh, 128] FP16 and K/V into SWA ring (slot = pos % swa) or global cache (slot = pos).
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint IN_FP16 = 0;
+layout(constant_id = 1) const uint KVQ8 = 0;
+
+const uint KVQ8_128_ROW = 136u;
+
+void kvq8_128_store(uint64_t row, uint d, float a) {
+  float16_t mh = float16_t(subgroupClusteredMax(abs(a), 32u));
+  float m = float(mh);
+  int c = m > 0.0 ? int(clamp(round(a / m * 127.0), -127.0, 127.0)) : 0;
+  I8(row + d).v[0] = int8_t(c);
+  if ((d & 31u) == 0u) F16(row + 128u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, qh, kcache, vcache;
+  uint nh, nkv, pos0, capacity, swa, xStride, useRope;
+  float eps, theta, qkScale;
+} p;
+
+shared float red[4];
+shared float vals[128];
+
+float load_x(uint64_t base, uint idx) {
+  return (IN_FP16 != 0u) ? float(F16(base + uint64_t(idx) * 2u).v[0]) : F32(base).v[idx];
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  uint pos = p.pos0 + t;
+  uint slot = (p.swa > 0u) ? (pos % p.capacity) : pos;
+  uint64_t xBase = p.x + uint64_t(t) * p.xStride * (IN_FP16 != 0u ? 2u : 4u);
+  uint qOff = 0u, kOff = p.nh * 128u, vOff = kOff + p.nkv * 128u;
+
+  if (h >= p.nh + p.nkv) {
+    uint vh = h - p.nh - p.nkv;
+    float a = load_x(xBase, vOff + vh * 128u + d);
+    if (KVQ8 != 0u)
+      kvq8_128_store(p.vcache + (uint64_t(vh) * p.capacity + slot) * KVQ8_128_ROW, d, a);
+    else
+      F16(p.vcache + (uint64_t(vh) * p.capacity + slot) * 256u).v[d] = float16_t(a);
+    return;
+  }
+
+  bool isQ = h < p.nh;
+  uint src = isQ ? (qOff + h * 128u) : (kOff + (h - p.nh) * 128u);
+  float a = load_x(xBase, src + d);
+  float s = subgroupAdd(a * a);
+  if (subgroupElect()) red[gl_SubgroupID] = s;
+  barrier();
+  float ss = red[0] + red[1] + red[2] + red[3];
+  a = a * inversesqrt(ss / 128.0 + p.eps) * (isQ ? p.qkScale : 1.0);
+
+  if (p.useRope != 0u) {
+    vals[d] = a;
+    barrier();
+    uint half_ = 64u;
+    uint i = d % half_;
+    float freq = pow(p.theta, -2.0 * float(i) / 128.0);
+    float ang = float(pos) * freq;
+    float c = cos(ang), sn = sin(ang);
+    a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn) : (vals[d] * c + vals[d - half_] * sn);
+  }
+
+  if (isQ) {
+    F16(p.qh + (uint64_t(t) * p.nh * 128u + h * 128u + d) * 2u).v[0] = float16_t(a);
+  } else {
+    uint kh = h - p.nh;
+    if (KVQ8 != 0u)
+      kvq8_128_store(p.kcache + (uint64_t(kh) * p.capacity + slot) * KVQ8_128_ROW, d, a);
+    else
+      F16(p.kcache + (uint64_t(kh) * p.capacity + slot) * 256u).v[d] = float16_t(a);
+  }
+}

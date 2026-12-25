@@ -1,0 +1,682 @@
+// Muse-Glimmer-1.5-30B pure-Vulkan RDNA3 target engine (52-layer dense, 3:1 SWA-2048 / Global NoPE,
+// 16:1 GQA, gated attention, pre/post RMSNorm, SHI4-G8 H512 linears, I8 head/embed, DFlash-2 tap hooks).
+#include "model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace eng {
+
+namespace {
+struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
+struct QuantWidePush { uint64_t x, signs, scaleIn, out; uint32_t K, xStride, outStride; };
+struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
+struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
+struct GemmShi4M16Push { uint64_t w, corr, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
+struct GemmI8M16Push { uint64_t w, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
+struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
+struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
+struct PostNormResPush { uint64_t x, add, wPost, wNext, xn, tapOut; uint32_t n, tapStride; float epsPost, epsPre; };
+struct MusePrepPush { uint64_t x, qh, kcache, vcache; uint32_t nh, nkv, pos0, capacity, swa, xStride, useRope; float eps, theta, qkScale; };
+struct MuseFaPush { uint64_t qh, kcache, vcache, gate, out, part; uint32_t nh, nkv, pos0, capacity, T, swa, gateStride, gateOff, kbPer, pad_; };
+struct MuseDecPush { uint64_t qh, kcache, vcache, part; uint32_t nh, nkv, pos, capacity, swa, chunks; };
+struct MuseMergePush { uint64_t part, gate, out; uint32_t nh, T, chunks, gateStride, gateOff; };
+struct SoftcapPush { uint64_t logits; uint32_t total; float scale, invCap, cap; };
+struct LogprobPush { uint64_t logits, targets, out; uint32_t V, T; };
+
+constexpr uint32_t Rec4k = 4608;
+constexpr uint32_t Rec6k = 7168;
+constexpr uint32_t Rec20k = 20480;
+constexpr uint32_t AttnChunk = 128;
+constexpr uint32_t MuseMaxVerify = 16;
+// SWA ring capacity = 2048 + 16 so partial rollback of up to 15 rejected verify tokens
+// never overwrites any entry inside the next committed token's SWA-2048 window (0 ms rollback!).
+constexpr uint32_t MuseSwaCap = 2048u + MuseMaxVerify;
+
+uint32_t muse_a8_stride(uint32_t K) {
+  if (K == 4096u) return Rec4k;
+  if (K == 6656u) return Rec6k;
+  if (K == 19968u) return Rec20k;
+  throw sq::Error("muse: unsupported K=" + std::to_string(K));
+}
+
+void rmsnorm_cpu_inplace(float *v, uint32_t n, float eps) {
+  double ss = 0.0;
+  for (uint32_t i = 0; i < n; ++i) ss += double(v[i]) * v[i];
+  float inv = 1.0f / std::sqrt(float(ss / double(n)) + eps);
+  for (uint32_t i = 0; i < n; ++i) v[i] *= inv;
+}
+} // namespace
+
+void Model::muse_init(const std::filesystem::path &spv) {
+  const auto &c = ck_.config();
+  if (c.hidden != 6656u || c.intermediate != 19968u || c.heads != 32u || c.kvHeads != 2u || c.headDim != 128u)
+    throw sq::Error("muse_init: unexpected Muse-Glimmer geometry");
+  if (!gpu_.info().cooperativeMatrix)
+    throw sq::Error("muse_init: RDNA3 cooperative matrix support required");
+
+  // Cap prefill chunk to 1024 to keep scratch compact (~160 MiB) while filling 8 TM=128 tiles.
+  if (opt_.chunk > 1024u) opt_.chunk = 1024u;
+
+  auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
+    return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
+  };
+
+  pipe_["quant_4096"] = mk("quant", sizeof(QuantPush), {4096u / 16u, 0u, 0u, 512u, 4u});
+  pipe_["quant_4096_h"] = mk("quant", sizeof(QuantPush), {4096u / 16u, 0u, 1u, 512u, 4u});
+  pipe_["quant_6656"] = mk("quant", sizeof(QuantPush), {6656u / 16u, 0u, 0u, 512u, 4u});
+  pipe_["quant_6656_h"] = mk("quant", sizeof(QuantPush), {6656u / 16u, 0u, 1u, 512u, 4u});
+  pipe_["quant_swiglu_19968"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 0u});
+  pipe_["quant_swiglu_19968_h"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 1u});
+
+  pipe_["shi4_32"] = mk("gemv_shi4", sizeof(GemvShi4Push), {32u});
+  pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
+
+  pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec4k});
+  pipe_["shi4_m16_4096_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec4k});
+  pipe_["shi4_m16_6656"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec6k});
+  pipe_["shi4_m16_6656_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec6k});
+  pipe_["shi4_m16_19968"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec20k});
+  pipe_["shi4_m16_19968_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec20k});
+  pipe_["i8_m16_6656"] = mk("gemm_i8_m16", sizeof(GemmI8M16Push), {0u, Rec6k});
+
+  pipe_["shi4_m128_4096"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec4k});
+  pipe_["shi4_m128_4096_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u, Rec4k});
+  pipe_["shi4_m128_6656"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec6k});
+  pipe_["shi4_m128_6656_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u, Rec6k});
+  pipe_["shi4_m128_19968"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec20k});
+  pipe_["shi4_m128_19968_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u, Rec20k});
+
+  pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
+  pipe_["rmsnorm_f32_nh"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 1u});
+  pipe_["post_norm_res"] = mk("muse_post_norm_res", sizeof(PostNormResPush), {0u, 0u});
+  pipe_["post_norm_res_ah"] = mk("muse_post_norm_res", sizeof(PostNormResPush), {1u, 0u});
+  pipe_["post_norm_res_nh"] = mk("muse_post_norm_res", sizeof(PostNormResPush), {0u, 1u});
+  pipe_["post_norm_res_anh"] = mk("muse_post_norm_res", sizeof(PostNormResPush), {1u, 1u});
+
+  pipe_["muse_prep"] = mk("muse_attn_prep", sizeof(MusePrepPush), {0u, 0u});
+  pipe_["muse_prep_h"] = mk("muse_attn_prep", sizeof(MusePrepPush), {1u, 0u});
+  pipe_["muse_prep_q8"] = mk("muse_attn_prep", sizeof(MusePrepPush), {0u, 1u});
+  pipe_["muse_prep_h_q8"] = mk("muse_attn_prep", sizeof(MusePrepPush), {1u, 1u});
+
+  pipe_["muse_fa"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 0u, 0u});
+  pipe_["muse_fa_h"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 0u, 0u});
+  pipe_["muse_fa_s"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 1u, 0u});
+  pipe_["muse_fa_s_h"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 1u, 0u});
+  pipe_["muse_fa_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 0u, 1u});
+  pipe_["muse_fa_h_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 0u, 1u});
+  pipe_["muse_fa_s_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 1u, 1u});
+  pipe_["muse_fa_s_h_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 1u, 1u});
+
+  pipe_["muse_dec"] = mk("muse_attn_dec", sizeof(MuseDecPush), {0u});
+  pipe_["muse_dec_q8"] = mk("muse_attn_dec", sizeof(MuseDecPush), {1u});
+  pipe_["muse_merge_dec"] = mk("muse_attn_merge", sizeof(MuseMergePush), {0u, 0u});
+  pipe_["muse_merge_fa"] = mk("muse_attn_merge", sizeof(MuseMergePush), {0u, 1u});
+  pipe_["muse_merge_fa_h"] = mk("muse_attn_merge", sizeof(MuseMergePush), {1u, 1u});
+  pipe_["muse_softcap"] = mk("muse_softcap", sizeof(SoftcapPush));
+  pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
+
+  muse_upload_weights();
+
+  // Count SWA vs Global layers
+  uint32_t swaCount = 0u, globCount = 0u;
+  museLayerIdx_.resize(c.layers, 0u);
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    if (c.isSwa[i]) museLayerIdx_[i] = swaCount++;
+    else museLayerIdx_[i] = globCount++;
+  }
+  museSwaLayers_ = swaCount;
+  museGlobalLayers_ = globCount;
+
+  // SWA-2048 ring KV cache lives in `state_` (fixed ~78.6 MiB regardless of context length!).
+  const uint64_t swaLayerBytes = 2ull * c.kvHeads * MuseSwaCap * c.headDim * 2ull;
+  state_ = gpu_.alloc(uint64_t(swaCount) * swaLayerBytes, "muse swa kv");
+
+  // Global NoPE layers live in `kv_` (sparse virtual paged, FP16 256B/row or Q8 136B/row).
+  if (const char *kq = std::getenv("ENGINE_KV_Q8"); kq && kq[0] == '1') {
+    kvQ8_ = true;
+    kvElemBytes_ = 136u;
+    kvSlabTokens_ = 8192u; // 8192 * 136 = 17 * 64 KiB
+  } else {
+    kvQ8_ = false;
+    kvElemBytes_ = 256u;
+    kvSlabTokens_ = 1024u; // 1024 * 256 = 4 * 64 KiB
+  }
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
+  const uint64_t kvTotalBytes = uint64_t(globCount) * 2ull * c.kvHeads * sliceStride;
+  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
+    vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "muse global kv");
+    if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
+        (uint64_t(kvSlabTokens_) * kvElemBytes_ % sp.sparseAlign) == 0) {
+      kv_ = std::move(sp);
+      kvCommitted_ = 0;
+    } else {
+      gpu_.free(sp);
+      kv_ = gpu_.alloc(kvTotalBytes, "muse global kv");
+      kvCommitted_ = opt_.capacity;
+    }
+  } else {
+    kv_ = gpu_.alloc(kvTotalBytes, "muse global kv");
+    kvCommitted_ = opt_.capacity;
+  }
+
+  // Scratch for single-token decode (and shared small regions)
+  uint64_t at = 0;
+  auto reg = [&](const char *n, uint64_t bytes) {
+    off_[n] = at;
+    at += (bytes + 255ull) & ~255ull;
+  };
+  const uint32_t H = c.hidden, F = c.intermediate;
+  const uint32_t qkvGateW = 2u * c.heads * c.headDim + 2u * c.kvHeads * c.headDim; // 8704
+  const uint32_t maxChunks = (opt_.capacity + AttnChunk - 1u) / AttnChunk;
+  reg("x", H * 4ull);
+  reg("xn", H * 4ull);
+  reg("a8", Rec20k);
+  reg("qkvg", qkvGateW * 4ull);
+  reg("qh", uint64_t(c.heads) * c.headDim * 2ull);
+  reg("part", uint64_t(c.heads) * maxChunks * 130ull * 4ull);
+  reg("attn_o", uint64_t(c.heads) * c.headDim * 4ull);
+  reg("gu", 2ull * F * 4ull);
+  reg("tmp", H * 4ull);
+  reg("lp", 32ull * 4ull);
+  scratch_ = gpu_.alloc(at, "muse scratch");
+
+  muse_alloc_batch();
+
+  // Optional DFlash-2 drafter
+  if (!opt_.draft.empty()) {
+    const auto &lm = ck_.weight("lm_head");
+    dflash2_ = std::make_unique<Dflash2Engine>(
+        opt_.draft, spv, gpu_, addr(lm.core), addr(lm.outputScale),
+        c.logitScale, c.logitSoftcap, opt_.chunk, opt_.verbose);
+    dflash2_->set_timing(opt_.timing);
+    mtpEnabled_ = true;
+    if (opt_.specK == 0u) opt_.specK = dflash2_->max_draft();
+    specTaps_ = gpu_.alloc(uint64_t(MuseMaxVerify) * dflash2_->num_taps() * H * 4ull, "muse verify taps");
+  }
+
+  uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MuseMaxVerify : 1u) * c.vocab * 4ull;
+  ioLogitsOff_ = H * 4ull + 256ull;
+  ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4ull + 4095ull) & ~4095ull;
+  io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4ull, "muse io");
+
+  auto emb = ck_.weight("token_embd");
+  embed_ = ck_.tensor(emb.core).data;
+  embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+  embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+
+  reset();
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "muse: %u layers (%u swa-2048 + %u global), resident %.2f GiB, swa %.1f MiB, global kv %s (%u pos, %u B/row)%s\n",
+                 c.layers, swaCount, globCount, gpu_.allocated() / 1073741824.0,
+                 state_.size / 1048576.0, kv_.sparse ? "sparse" : "eager",
+                 opt_.capacity, kvElemBytes_, dflash2_ ? " + DFlash-2" : "");
+}
+
+void Model::muse_upload_weights() {
+  const auto &c = ck_.config();
+  std::vector<std::string> names;
+  auto addW = [&](const std::string &wn) {
+    const auto &w = ck_.weight(wn);
+    names.push_back(w.core);
+    if (!w.corrections.empty()) names.push_back(w.corrections);
+    if (!w.inputScale.empty()) names.push_back(w.inputScale);
+    if (!w.outputScale.empty()) names.push_back(w.outputScale);
+    if (!w.signs.empty()) names.push_back(w.signs);
+  };
+  addW("lm_head");
+  names.push_back("output_norm");
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    std::string p = "blk." + std::to_string(i) + ".";
+    names.push_back(p + "attn_norm");
+    names.push_back(p + "attn_post_norm");
+    names.push_back(p + "ffn_norm");
+    names.push_back(p + "ffn_post_norm");
+    addW(p + "attn_qkv_gate");
+    addW(p + "attn_output");
+    addW(p + "ffn_gate_up");
+    addW(p + "ffn_down");
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  std::stable_sort(names.begin(), names.end(),
+                   [&](const std::string &a, const std::string &b) { return ck_.tensor_size(a) > ck_.tensor_size(b); });
+
+  const uint64_t arenaCap = 1ull << 30;
+  std::vector<uint64_t> used;
+  for (const auto &n : names) {
+    uint64_t sz = (ck_.tensor_size(n) + 64ull + 255ull) & ~255ull;
+    uint32_t a = 0;
+    while (a < used.size() && used[a] + sz > arenaCap) ++a;
+    if (a == used.size()) used.push_back(0);
+    weights_[n] = {a, used[a], ck_.tensor_size(n)};
+    used[a] += sz;
+  }
+  for (uint64_t bytes : used) arenas_.push_back(gpu_.alloc(bytes, "muse weights"));
+  for (const auto &n : names) {
+    auto b = ck_.tensor(n);
+    const auto &pl = weights_[n];
+    gpu_.upload_stage(arenas_[pl.arena], pl.off, b.data, b.size);
+  }
+  gpu_.upload_flush();
+}
+
+void Model::muse_alloc_batch() {
+  const auto &c = ck_.config();
+  const uint64_t B = std::max<uint64_t>(opt_.chunk, MuseMaxVerify);
+  const uint64_t H = c.hidden, F = c.intermediate;
+  const uint64_t qkvGateW = 2u * c.heads * c.headDim + 2u * c.kvHeads * c.headDim; // 8704
+  uint64_t at = 0;
+  auto breg = [&](const char *n, uint64_t bytes) {
+    boff_[n] = at;
+    at += (bytes + 255ull) & ~255ull;
+  };
+  breg("x", B * H * 4ull);
+  breg("xn", B * H * 2ull);        // FP16 pre-norm handoff (or FP32 for small verify <= 16)
+  breg("xn32", MuseMaxVerify * H * 4ull);
+  breg("a8", B * Rec20k);
+  breg("qkvg", B * qkvGateW * 2ull); // FP16
+  breg("qh", B * c.heads * c.headDim * 2ull);
+  breg("attn_o", B * c.heads * c.headDim * 2ull);
+  breg("gu", B * 2ull * F * 2ull); // FP16
+  breg("tmp", B * H * 2ull);       // FP16
+  breg("part", 16ull * B * c.heads * 130ull * 4ull);
+  batch_ = gpu_.alloc(at, "muse batch");
+}
+
+void Model::muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                        bool inFp16, bool outFp16, bool swiglu) {
+  const auto &w = ck_.weight(wname);
+  const uint32_t K = uint32_t(w.k), N = uint32_t(w.n);
+  const uint32_t stride = muse_a8_stride(K);
+  const uint64_t a8 = (T == 1u) ? (scratch_.address + off_["a8"]) : (batch_.address + boff_["a8"]);
+  const uint64_t signs = w.rotated ? addr(w.signs) : 0ull;
+  const uint64_t scaleIn = w.inputScale.empty() ? 0ull : addr(w.inputScale);
+
+  if (K == 19968u) {
+    QuantWidePush qp{inAddr, signs, scaleIn, a8, K, swiglu ? (2u * K) : K, stride};
+    gpu_.dispatch(pipe_.at(inFp16 ? "quant_swiglu_19968_h" : "quant_swiglu_19968"), qp, T);
+  } else {
+    QuantPush qp{inAddr, signs, scaleIn, 0, 0, 0, a8, K, K, 0, 0, stride, 0.f, 0.f};
+    std::string qk = "quant_" + std::to_string(K) + (inFp16 ? "_h" : "");
+    gpu_.dispatch(pipe_.at(qk), qp, T);
+  }
+  gpu_.barrier();
+
+  if (w.codec == sq::Codec::SHI4P) {
+    if (T == 1u) {
+      GemvShi4Push gp{addr(w.core), addr(w.corrections), a8, addr(w.outputScale), outAddr, 0, K, N, stride, N};
+      gpu_.dispatch(pipe_.at("shi4_32"), gp, (N + 3u) / 4u);
+    } else if (T <= 16u) {
+      GemmShi4M16Push gp{addr(w.core), addr(w.corrections), a8, addr(w.outputScale), outAddr, K, N, 0u, T, N, 0u};
+      std::string pk = "shi4_m16_" + std::to_string(K) + (outFp16 ? "_h" : "");
+      gpu_.dispatch(pipe_.at(pk), gp, (N + 63u) / 64u, 1u);
+    } else {
+      GemmPush gp{addr(w.core), a8, addr(w.outputScale), outAddr, 0, 0, addr(w.corrections), 0, K, N, N, 0u, T, N, 0, 0, 0};
+      std::string pk = "shi4_m128_" + std::to_string(K) + (outFp16 ? "_h" : "");
+      gpu_.dispatch(pipe_.at(pk), gp, (N + 127u) / 128u, (T + 127u) / 128u);
+    }
+  } else if (w.codec == sq::Codec::I8) {
+    if (T == 1u) {
+      GemvI8Push gp{addr(w.core), a8, addr(w.outputScale), outAddr, 0, K, N, stride, N};
+      gpu_.dispatch(pipe_.at("gemv_i8"), gp, (N + 3u) / 4u);
+    } else {
+      GemmI8M16Push gp{addr(w.core), a8, addr(w.outputScale), outAddr, K, N, 0u, T, N, 0u};
+      gpu_.dispatch(pipe_.at("i8_m16_6656"), gp, (N + 63u) / 64u, (T + 15u) / 16u);
+    }
+  } else {
+    throw sq::Error("muse_linear: unsupported codec on " + wname);
+  }
+  gpu_.barrier();
+}
+
+void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, uint64_t tapBase,
+                       uint32_t tapStrideFloats) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  const uint32_t qkvGateW = 2u * c.heads * c.headDim + 2u * c.kvHeads * c.headDim; // 8704
+  const uint32_t gateOff = c.heads * c.headDim + 2u * c.kvHeads * c.headDim;        // 4608
+  const bool fp16 = batchMode;
+  auto R = [&](const char *n) { return batchMode ? (batch_.address + boff_[n]) : (scratch_.address + off_[n]); };
+  const std::string p = "blk." + std::to_string(i) + ".";
+
+  if (i == 0u) {
+    NormPush nm{R("x"), addr(p + "attn_norm"), R("xn"), 0, H, 0, c.eps};
+    gpu_.dispatch(pipe_.at(fp16 ? "rmsnorm_f32_nh" : "rmsnorm_f32"), nm, T);
+    gpu_.barrier();
+    stamp("norm");
+  }
+
+  // 1. Fused Q + K + V + Gate projection
+  muse_linear(p + "attn_qkv_gate", R("xn"), T, R("qkvg"), fp16, fp16, false);
+  stamp("attn.in");
+
+  // 2. QK-norm + conditional RoPE (SWA only) + KV store
+  const bool isSwa = c.isSwa[i];
+  const uint32_t lidx = museLayerIdx_[i];
+  uint64_t kc = 0, vc = 0;
+  uint32_t kvCap = 0;
+  bool useQ8 = false;
+  if (isSwa) {
+    const uint64_t layerBytes = 2ull * c.kvHeads * MuseSwaCap * c.headDim * 2ull;
+    kc = state_.address + uint64_t(lidx) * layerBytes;
+    vc = kc + layerBytes / 2ull;
+    kvCap = MuseSwaCap;
+  } else {
+    const uint64_t halfBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
+    kc = kv_.address + uint64_t(lidx) * 2ull * halfBytes;
+    vc = kc + halfBytes;
+    kvCap = opt_.capacity;
+    useQ8 = kvQ8_;
+  }
+  MusePrepPush pp{R("qkvg"), R("qh"), kc, vc, c.heads, c.kvHeads, pos0, kvCap,
+                  isSwa ? c.swaWindow : 0u, qkvGateW, isSwa ? 1u : 0u,
+                  c.eps, c.ropeTheta, c.qkScale};
+  const char *prepPipe = fp16 ? (useQ8 ? "muse_prep_h_q8" : "muse_prep_h")
+                              : (useQ8 ? "muse_prep_q8" : "muse_prep");
+  gpu_.dispatch(pipe_.at(prepPipe), pp, c.heads + 2u * c.kvHeads, T);
+  gpu_.barrier();
+  stamp("attn.prep");
+
+  // 3. Attention core + fused sigmoid(gate) * out
+  if (!batchMode) {
+    // T = 1: 16:1 GQA FP16 WMMA decode (all 16 Q heads fill 1 16x16 WMMA tile!)
+    const uint32_t nKeys = isSwa ? std::min(pos0 + 1u, c.swaWindow) : (pos0 + 1u);
+    const uint32_t chunks = (nKeys + AttnChunk - 1u) / AttnChunk;
+    MuseDecPush dp{R("qh"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, kvCap,
+                   isSwa ? c.swaWindow : 0u, chunks};
+    gpu_.dispatch(pipe_.at(useQ8 ? "muse_dec_q8" : "muse_dec"), dp, c.kvHeads, chunks);
+    gpu_.barrier();
+    MuseMergePush mp{R("part"), R("qkvg"), R("attn_o"), c.heads, 1u, chunks, qkvGateW, gateOff};
+    gpu_.dispatch(pipe_.at("muse_merge_dec"), mp, c.heads, 1u);
+    gpu_.barrier();
+  } else {
+    // T >= 2 (verify & prefill): Transposed FP16 WMMA FlashAttention (with split-K for small T at long ctx!)
+    const uint32_t lastPos = pos0 + T - 1u;
+    const uint32_t pStart = (isSwa && pos0 + 1u > c.swaWindow) ? (pos0 + 1u - c.swaWindow) : 0u;
+    const uint32_t nkb = (lastPos >> 5u) + 1u - (pStart >> 5u);
+    uint32_t splits = 1u, kbPer = nkb;
+    if (T <= 64u && nkb >= 16u) {
+      splits = std::min<uint32_t>(16u, std::max<uint32_t>(2u, nkb / 4u));
+      kbPer = (nkb + splits - 1u) / splits;
+    }
+    if (splits > 1u) {
+      MuseFaPush fp{R("qh"), kc, vc, R("qkvg"), R("attn_o"), R("part"),
+                    c.heads, c.kvHeads, pos0, kvCap, T, isSwa ? c.swaWindow : 0u, qkvGateW, gateOff, kbPer, 0u};
+      gpu_.dispatch(pipe_.at(useQ8 ? "muse_fa_s_h_q8" : "muse_fa_s_h"), fp, (T + 15u) / 16u, c.kvHeads * 2u, splits);
+      gpu_.barrier();
+      MuseMergePush mp{R("part"), R("qkvg"), R("attn_o"), c.heads, T, splits, qkvGateW, gateOff};
+      gpu_.dispatch(pipe_.at("muse_merge_fa_h"), mp, c.heads, T);
+      gpu_.barrier();
+    } else {
+      MuseFaPush fp{R("qh"), kc, vc, R("qkvg"), R("attn_o"), 0,
+                    c.heads, c.kvHeads, pos0, kvCap, T, isSwa ? c.swaWindow : 0u, qkvGateW, gateOff, 0u, 0u};
+      gpu_.dispatch(pipe_.at(useQ8 ? "muse_fa_h_q8" : "muse_fa_h"), fp, (T + 15u) / 16u, c.kvHeads * 2u, 1u);
+      gpu_.barrier();
+    }
+  }
+  stamp("attn.core");
+
+  // 4. o_proj + fused post_attn_norm(1e-8) + residual + pre_ffn_norm(1e-5)
+  muse_linear(p + "attn_output", R("attn_o"), T, R("tmp"), fp16, fp16, false);
+  stamp("attn.out");
+
+  PostNormResPush pn0{R("x"), R("tmp"), addr(p + "attn_post_norm"), addr(p + "ffn_norm"), R("xn"), 0,
+                      H, 0, c.postNormEps, c.eps};
+  gpu_.dispatch(pipe_.at(fp16 ? "post_norm_res_anh" : "post_norm_res"), pn0, T);
+  gpu_.barrier();
+  stamp("norm");
+
+  // 5. Fused gate_up_proj + fused SwiGLU+quant + down_proj
+  muse_linear(p + "ffn_gate_up", R("xn"), T, R("gu"), fp16, fp16, false);
+  stamp("mlp.gu");
+  muse_linear(p + "ffn_down", R("gu"), T, R("tmp"), fp16, fp16, true);
+  stamp("mlp.dn");
+
+  // 6. Fused post_ffn_norm(1e-8) + residual + next layer pre_attn_norm (or output_norm on final layer)
+  //    AND optional DFlash-2 tap export if layer i is in dflash2_->target_layers()!
+  uint64_t tapDst = 0;
+  if (tapBase != 0 && dflash2_) {
+    const auto &tl = dflash2_->target_layers();
+    for (uint32_t ti = 0; ti < tl.size(); ++ti) {
+      if (tl[ti] == i) {
+        tapDst = tapBase + uint64_t(ti) * H * 4ull;
+        break;
+      }
+    }
+  }
+  const uint64_t wNext = (i + 1u < c.layers) ? addr("blk." + std::to_string(i + 1u) + ".attn_norm") : addr("output_norm");
+  // On final layer, output_norm writes FP32 xn for lm_head (or xn32 in batch mode when T <= 16)
+  const bool nextIsLast = (i + 1u == c.layers);
+  const bool nextFp16 = fp16 && !nextIsLast;
+  const uint64_t xnDst = (fp16 && nextIsLast && T <= MuseMaxVerify) ? R("xn32") : R("xn");
+  PostNormResPush pn1{R("x"), R("tmp"), addr(p + "ffn_post_norm"), wNext, xnDst, tapDst,
+                      H, tapStrideFloats, c.postNormEps, c.eps};
+  const char *pnPipe = fp16 ? (nextFp16 ? "post_norm_res_anh" : "post_norm_res_ah") : "post_norm_res";
+  gpu_.dispatch(pipe_.at(pnPipe), pn1, T);
+  gpu_.barrier();
+  stamp("norm");
+}
+
+void Model::muse_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits) {
+  const auto &c = ck_.config();
+  muse_linear("lm_head", xnAddr, T, outLogits, false, false, false);
+  stamp("head");
+  if (c.logitScale != 1.0f || c.logitSoftcap > 0.0f) {
+    uint32_t total = T * c.vocab;
+    SoftcapPush sp{outLogits, total, c.logitScale,
+                   c.logitSoftcap > 0.f ? (1.f / c.logitSoftcap) : 0.f, c.logitSoftcap};
+    gpu_.dispatch(pipe_.at("muse_softcap"), sp, (total + 1023u) / 1024u);
+    gpu_.barrier();
+  }
+}
+
+std::vector<float> Model::muse_step(uint32_t token, int stopAfter) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  if (pos_ >= opt_.capacity) throw sq::Error("KV cache full");
+  ensure_kv(pos_ + 1u);
+
+  float *hIn = static_cast<float *>(io_.map);
+  embed_token(token, hIn);
+  rmsnorm_cpu_inplace(hIn, H, c.eps);
+
+  stamps_.clear();
+  gpu_.begin();
+  stamp("start");
+  gpu_.copy(io_, 0, scratch_, off_["x"], uint64_t(H) * 4ull);
+  gpu_.barrier();
+
+  const uint32_t last = stopAfter >= 0 ? uint32_t(stopAfter) : c.layers - 1u;
+  const uint64_t tapBase = dflash2_ ? dflash2_->step_taps_addr() : 0ull;
+  const uint32_t tapStride = dflash2_ ? (dflash2_->num_taps() * H) : 0u;
+  for (uint32_t i = 0; i <= last; ++i) {
+    muse_layer(i, 1u, pos_, false, tapBase, tapStride);
+    if (opt_.trace) {
+      gpu_.copy(scratch_, off_["x"], io_, ioLogitsOff_ + uint64_t(c.vocab) * 4ull + uint64_t(i) * H * 4ull, uint64_t(H) * 4ull);
+    }
+  }
+
+  if (stopAfter >= 0) {
+    gpu_.copy(scratch_, off_["x"], io_, ioLogitsOff_, uint64_t(H) * 4ull);
+    gpu_.host_barrier();
+    gpu_.submit_wait();
+    collect_timing();
+    pos_++;
+    std::vector<float> out(H);
+    std::memcpy(out.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_, uint64_t(H) * 4ull);
+    return out;
+  }
+
+  muse_head(scratch_.address + off_["xn"], 1u, io_.address + ioLogitsOff_);
+  gpu_.host_barrier();
+  if (dflash2_) {
+    dflash2_->store_context_kv(1u, pos_, dflash2_->step_taps_addr(), false);
+    stamp("dflash.ctx");
+  }
+  gpu_.submit_wait();
+  collect_timing();
+
+  if (opt_.trace) {
+    trace_.resize(uint64_t(c.layers) * H);
+    std::memcpy(trace_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_ + uint64_t(c.vocab) * 4ull,
+                trace_.size() * 4ull);
+  }
+  pos_++;
+  lastLogits_.resize(c.vocab);
+  std::memcpy(lastLogits_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_, uint64_t(c.vocab) * 4ull);
+  return lastLogits_;
+}
+
+void Model::muse_prefill(const std::vector<uint32_t> &ids) {
+  if (ids.empty()) return;
+  if (ids.size() == 1u && !lpTargets_) {
+    muse_step(ids[0], -1);
+    return;
+  }
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  if (pos_ + ids.size() > opt_.capacity) throw sq::Error("KV cache full");
+  ensure_kv(pos_ + uint32_t(ids.size()));
+
+  const uint32_t total = uint32_t(ids.size());
+  const uint32_t lps = std::max(1u, opt_.layersPerSubmit);
+  timing_.clear();
+
+  for (uint32_t off = 0u; off < total; off += opt_.chunk) {
+    const uint32_t Tn = std::min(opt_.chunk, total - off);
+    const bool lastChunk = (off + Tn == total);
+    float *hEmb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
+    for (uint32_t t = 0; t < Tn; ++t) {
+      embed_token(ids[off + t], hEmb + uint64_t(t) * H);
+      rmsnorm_cpu_inplace(hEmb + uint64_t(t) * H, H, c.eps);
+    }
+
+    const uint64_t tapBase = dflash2_ ? dflash2_->prefill_taps_addr() : 0ull;
+    const uint32_t tapStride = dflash2_ ? (dflash2_->num_taps() * H) : 0u;
+
+    for (uint32_t l0 = 0u; l0 < c.layers; l0 += lps) {
+      const uint32_t l1 = std::min(c.layers, l0 + lps);
+      stamps_.clear();
+      gpu_.begin();
+      stamp("start");
+      if (l0 == 0u) {
+        gpu_.copy(io_, ioEmbedOff_, batch_, boff_["x"], uint64_t(Tn) * H * 4ull);
+        gpu_.barrier();
+      }
+      for (uint32_t i = l0; i < l1; ++i)
+        muse_layer(i, Tn, pos_, true, tapBase, tapStride);
+      gpu_.submit_wait();
+      if (opt_.timing) {
+        auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+        for (std::size_t s = 1; s < stamps_.size() && s < ts.size(); ++s)
+          timing_[stamps_[s]] += (ts[s] - ts[s - 1]) * 1e-6;
+      }
+      emit_prefill_progress(off, Tn, total, l1, c.layers);
+    }
+
+    if (dflash2_) {
+      dflash2_->store_context_kv(Tn, pos_, dflash2_->prefill_taps_addr(), true);
+    }
+
+    if (lpTargets_) {
+      // Score every token in chunk via lm_head + logprob
+      const uint64_t xnFinal = (Tn <= MuseMaxVerify) ? (batch_.address + boff_["xn32"]) : (batch_.address + boff_["xn"]);
+      for (uint32_t t = 0; t < Tn; ++t) {
+        gpu_.begin();
+        muse_head(xnFinal + uint64_t(t) * H * 4ull, 1u, io_.address + ioLogitsOff_);
+        gpu_.host_barrier();
+        gpu_.submit_wait();
+        const float *lg = reinterpret_cast<const float *>(static_cast<const uint8_t *>(io_.map) + ioLogitsOff_);
+        double mx = lg[0];
+        for (uint32_t v = 1; v < c.vocab; ++v) mx = std::max<double>(mx, lg[v]);
+        double s = 0.0;
+        for (uint32_t v = 0; v < c.vocab; ++v) s += std::exp(double(lg[v]) - mx);
+        uint32_t tgt = (*lpTargets_)[off + t];
+        lpOut_[off + t] = float(double(lg[tgt]) - mx - std::log(s));
+      }
+    } else if (lastChunk) {
+      // Compute logits ONLY for the final token of the prompt!
+      const uint64_t xnFinal = (Tn <= MuseMaxVerify) ? (batch_.address + boff_["xn32"]) : (batch_.address + boff_["xn"]);
+      stamps_.clear();
+      gpu_.begin();
+      stamp("start");
+      muse_head(xnFinal + uint64_t(Tn - 1u) * H * 4ull, 1u, io_.address + ioLogitsOff_);
+      gpu_.host_barrier();
+      gpu_.submit_wait();
+      if (opt_.timing) {
+        auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
+        for (std::size_t s = 1; s < stamps_.size() && s < ts.size(); ++s)
+          timing_[stamps_[s]] += (ts[s] - ts[s - 1]) * 1e-6;
+      }
+      lastLogits_.resize(c.vocab);
+      std::memcpy(lastLogits_.data(), static_cast<const uint8_t *>(io_.map) + ioLogitsOff_, uint64_t(c.vocab) * 4ull);
+    }
+    pos_ += Tn;
+  }
+}
+
+void Model::muse_verify_forward(const std::vector<uint32_t> &tokens,
+                                std::vector<std::vector<float>> &outLogits) {
+  const uint32_t Tn = uint32_t(tokens.size());
+  if (Tn < 2u || Tn > MuseMaxVerify) throw sq::Error("muse_verify_forward: T must be 2..16");
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden;
+  if (pos_ + Tn > opt_.capacity) throw sq::Error("KV cache full");
+  ensure_kv(pos_ + Tn);
+
+  float *hEmb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
+  for (uint32_t t = 0; t < Tn; ++t) {
+    embed_token(tokens[t], hEmb + uint64_t(t) * H);
+    rmsnorm_cpu_inplace(hEmb + uint64_t(t) * H, H, c.eps);
+  }
+
+  stamps_.clear();
+  gpu_.begin();
+  stamp("start");
+  gpu_.copy(io_, ioEmbedOff_, batch_, boff_["x"], uint64_t(Tn) * H * 4ull);
+  gpu_.barrier();
+
+  const uint64_t tapBase = dflash2_ ? specTaps_.address : 0ull;
+  const uint32_t tapStride = dflash2_ ? (dflash2_->num_taps() * H) : 0u;
+  for (uint32_t i = 0; i < c.layers; ++i)
+    muse_layer(i, Tn, pos_, true, tapBase, tapStride);
+
+  muse_head(batch_.address + boff_["xn32"], Tn, io_.address + ioLogitsOff_);
+  gpu_.host_barrier();
+  gpu_.submit_wait();
+  collect_timing();
+
+  lastVerifyT_ = Tn;
+  outLogits.resize(Tn);
+  const float *base = reinterpret_cast<const float *>(static_cast<const uint8_t *>(io_.map) + ioLogitsOff_);
+  for (uint32_t t = 0; t < Tn; ++t) {
+    outLogits[t].assign(base + uint64_t(t) * c.vocab, base + uint64_t(t + 1u) * c.vocab);
+  }
+}
+
+void Model::muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                               const std::vector<float> &finalLogits) {
+  if (keep == 0u || keep > tokens.size()) throw sq::Error("muse_verify_commit: bad keep");
+  // Zero-cost rollback: Global KV entries >= pos_ + keep are simply ignored/overwritten,
+  // and SWA ring capacity is 2048 + 16 so rejected tokens never overwrite active window entries!
+  if (dflash2_) {
+    dflash2_->store_context_kv(keep, pos_, specTaps_.address, true);
+  }
+  pos_ += keep;
+  lastLogits_ = finalLogits;
+}
+
+std::vector<uint32_t> Model::muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive) {
+  if (!dflash2_) throw sq::Error("dflash2 not initialized");
+  return dflash2_->draft_block(
+      anchorTok, [this](uint32_t tok, float *dst) { embed_token(tok, dst); }, pos_, K, adaptive);
+}
+
+} // namespace eng

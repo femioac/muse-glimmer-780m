@@ -1,0 +1,27 @@
+#version 460
+// DFlash-2 dynamic grouped causal conv (kernel_size=2, group_size=16) over block [T, H]:
+//   w(t, tap, d) = base[side, tap, d] + dynamic[t, side, tap, d / groupSize]
+//   out[t, d] = w(t, 0, d) * x[t, d] + (t > 0 ? w(t, 1, d) * x[t - 1, d] : 0)
+// Grid: (ceil(H/256), T), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, dyn, base, out_;
+  uint H, T, nGroups, groupSize, side;
+} p;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (d >= p.H || t >= p.T) return;
+  uint g = d / p.groupSize;
+  uint dynBase = ((t * 2u + p.side) * 2u) * p.nGroups + g;
+  uint bBase = (p.side * 2u) * p.H + d;
+  float w0 = F32(p.base).v[bBase] + F32(p.dyn).v[dynBase];
+  float val = w0 * F32(p.x + uint64_t(t) * p.H * 4u).v[d];
+  if (t > 0u) {
+    float w1 = F32(p.base).v[bBase + p.H] + F32(p.dyn).v[dynBase + p.nGroups];
+    val += w1 * F32(p.x + uint64_t(t - 1u) * p.H * 4u).v[d];
+  }
+  F32(p.out_ + uint64_t(t) * p.H * 4u).v[d] = val;
+}

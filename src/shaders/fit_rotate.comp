@@ -5,21 +5,25 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P { uint64_t src, signs, dst; uint K, rowOffset, H; } p;
-shared float v[4096];
+shared float v[512];
 void main() {
   uint row = gl_WorkGroupID.x + p.rowOffset, tid = gl_LocalInvocationID.x, K = p.K;
-  for (uint k = tid; k < K; k += 256)
-    v[k] = bf16(U16(p.src + uint64_t(row) * K * 2).v[k]) * F32(p.signs).v[k];
-  barrier();
-  for (uint h = 1; h < p.H; h <<= 1) {
-    for (uint j = tid; j < K / 2; j += 256) {
-      uint i = (j / h) * 2 * h + (j % h);
-      float a = v[i], b = v[i + h];
-      v[i] = a + b;
-      v[i + h] = a - b;
+  float norm = inversesqrt(float(p.H));
+  for (uint b0 = 0; b0 < K; b0 += p.H) {
+    for (uint k = tid; k < p.H; k += 256)
+      v[k] = bf16(U16(p.src + uint64_t(row) * K * 2).v[b0 + k]) * F32(p.signs).v[b0 + k];
+    barrier();
+    for (uint h = 1; h < p.H; h <<= 1) {
+      for (uint j = tid; j < p.H / 2; j += 256) {
+        uint i = (j / h) * 2 * h + (j % h);
+        float a = v[i], b = v[i + h];
+        v[i] = a + b;
+        v[i + h] = a - b;
+      }
+      barrier();
     }
+    for (uint k = tid; k < p.H; k += 256)
+      F32(p.dst + uint64_t(row) * K * 4).v[b0 + k] = v[k] * norm;
     barrier();
   }
-  float norm = inversesqrt(float(p.H));
-  for (uint k = tid; k < K; k += 256) F32(p.dst + uint64_t(row) * K * 4).v[k] = v[k] * norm;
 }

@@ -1,0 +1,161 @@
+#version 460
+// DFlash-2 Candidate Selector:
+// MODE=0 (Top-K Pass 1): grid (numWg, T-1), finds per-WG top-16 (val, idx) over vocab logits.
+// MODE=1 (Top-K Pass 2): grid (1, T-1), merges numWg*16 partials into exact top-16 candIds & unary scores.
+// MODE=2 (Pairwise Lattice): grid (16, T-1), computes 16x16 transition scores + unary using BF16 codebooks & gate.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t logits, partVal, partIdx, candIdx, candVal, gate, prevCb, nextCb, scores;
+  uint vocab, numWg, rank, anchorTok;
+} p;
+
+const uint K = 16u;
+shared float shVal[256];
+shared uint shIdx[256];
+shared float red[8];
+
+void argmax_reduce(uint tid, uint count, out float bestV, out uint bestI) {
+  float v = (tid < count) ? shVal[tid] : -1e30;
+  uint idx = (tid < count) ? shIdx[tid] : 0u;
+  // Subgroup max with tie-break to smaller index
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    float ov = subgroupShuffleXor(v, off);
+    uint oi = subgroupShuffleXor(idx, off);
+    if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+  }
+  uint sg = gl_SubgroupID;
+  if (subgroupElect()) { red[sg] = v; shIdx[248u + sg] = idx; }
+  barrier();
+  if (sg == 0u) {
+    uint lane = gl_SubgroupInvocationID;
+    v = (lane < 8u) ? red[lane] : -1e30;
+    idx = (lane < 8u) ? shIdx[248u + lane] : 0u;
+    for (uint off = 4u; off > 0u; off >>= 1u) {
+      float ov = subgroupShuffleXor(v, off);
+      uint oi = subgroupShuffleXor(idx, off);
+      if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    if (lane == 0u) { red[0] = v; shIdx[248u] = idx; }
+  }
+  barrier();
+  bestV = red[0];
+  bestI = shIdx[248u];
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint pos = gl_WorkGroupID.y; // 0 .. (T-2), corresponds to block position t = pos + 1
+
+  if (MODE == 0u) {
+    uint wg = gl_WorkGroupID.x;
+    uint chunk = (p.vocab + p.numWg - 1u) / p.numWg;
+    uint beg = wg * chunk;
+    uint end = min(p.vocab, beg + chunk);
+    F32 L = F32(p.logits + uint64_t(pos + 1u) * p.vocab * 4u);
+
+    // Each thread tracks its own top-1? No: maintain thread-local top-16? Too many regs; instead:
+    // Find max per thread -> extract top-16 iteratively by masking already-picked indices in a tiny array!
+    uint picked[16];
+    for (uint k = 0u; k < K; ++k) {
+      float mv = -1e30;
+      uint mi = 0u;
+      for (uint i = beg + tid; i < end; i += 256u) {
+        bool used = false;
+        for (uint j = 0u; j < k; ++j) if (picked[j] == i) used = true;
+        if (!used) {
+          float v = L.v[i];
+          if (v > mv) { mv = v; mi = i; }
+        }
+      }
+      shVal[tid] = mv;
+      shIdx[tid] = mi;
+      barrier();
+      // Reduce 256 threads
+      for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+          float ov = shVal[tid + s];
+          uint oi = shIdx[tid + s];
+          if (ov > shVal[tid] || (ov == shVal[tid] && oi < shIdx[tid])) {
+            shVal[tid] = ov;
+            shIdx[tid] = oi;
+          }
+        }
+        barrier();
+      }
+      picked[k] = shIdx[0];
+      if (tid == 0u) {
+        uint dst = (pos * p.numWg + wg) * K + k;
+        F32(p.partVal).v[dst] = shVal[0];
+        U32(p.partIdx).v[dst] = shIdx[0];
+      }
+      barrier();
+    }
+    return;
+  }
+
+  if (MODE == 1u) {
+    uint total = p.numWg * K; // e.g. 64 * 16 = 1024
+    F32 PV = F32(p.partVal + uint64_t(pos) * total * 4u);
+    U32 PI = U32(p.partIdx + uint64_t(pos) * total * 4u);
+    uint pickedSlot[16];
+    for (uint k = 0u; k < K; ++k) {
+      float mv = -1e30;
+      uint mi = 0u;
+      for (uint i = tid; i < total; i += 256u) {
+        bool used = false;
+        for (uint j = 0u; j < k; ++j) if (pickedSlot[j] == i) used = true;
+        if (!used) {
+          float v = PV.v[i];
+          if (v > mv) { mv = v; mi = i; }
+        }
+      }
+      shVal[tid] = mv;
+      shIdx[tid] = mi;
+      barrier();
+      for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+          float ov = shVal[tid + s];
+          uint oi = shIdx[tid + s];
+          if (ov > shVal[tid] || (ov == shVal[tid] && oi < shIdx[tid])) {
+            shVal[tid] = ov;
+            shIdx[tid] = oi;
+          }
+        }
+        barrier();
+      }
+      pickedSlot[k] = shIdx[0];
+      if (tid == 0u) {
+        F32(p.candVal).v[pos * K + k] = shVal[0];
+        U32(p.candIdx).v[pos * K + k] = PI.v[shIdx[0]];
+      }
+      barrier();
+    }
+    return;
+  }
+
+  // MODE == 2: grid = (16, T-1), x = pred slot p in 0..15, y = pos in 0..T-2 (block token t = pos + 1).
+  // For pos == 0 (t = 1), all pred slots use anchorTok (or pred == 0 computes it and broadcasts).
+  uint predSlot = gl_WorkGroupID.x;
+  if (pos == 0u && predSlot > 0u) return;
+  uint predTok = (pos == 0u) ? p.anchorTok : U32(p.candIdx).v[(pos - 1u) * K + predSlot];
+  float g = F32(p.gate + uint64_t(pos + 1u) * p.rank * 4u).v[tid];
+  float pv = bf16_at(p.prevCb + uint64_t(predTok) * p.rank * 2u, tid);
+  float cond = pv * g;
+
+  for (uint k = 0u; k < K; ++k) {
+    uint nextTok = U32(p.candIdx).v[pos * K + k];
+    float nv = bf16_at(p.nextCb + uint64_t(nextTok) * p.rank * 2u, tid);
+    float d = subgroupAdd(cond * nv);
+    if (subgroupElect()) red[gl_SubgroupID] = d;
+    barrier();
+    if (tid == 0u) {
+      float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+      float unary = F32(p.candVal).v[pos * K + k];
+      F32(p.scores).v[(pos * K + predSlot) * K + k] = tot + unary;
+    }
+    barrier();
+  }
+}

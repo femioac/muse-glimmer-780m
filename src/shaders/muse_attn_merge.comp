@@ -1,0 +1,43 @@
+#version 460
+// Merge split-K attention partials (hd=128) and fuse sigmoid(gate) * out.
+// Mode 0 (DEC_LAYOUT = 0): part layout from muse_attn_dec: part[(gh * chunks + c) * 130], T = 1.
+// Mode 1 (DEC_LAYOUT = 1): part layout from muse_attn_fa SPLIT=1: part[((c * T + t) * nh + gh) * 130].
+// Grid: (nh, T), local_size_x = 128 (1 thread per head dim).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint GATE_OUT_FP16 = 0;
+layout(constant_id = 1) const uint FA_LAYOUT = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t part, gate, out_;
+  uint nh, T, chunks, gateStride, gateOff;
+} p;
+
+void main() {
+  uint gh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+  float m = -1e30;
+  for (uint c = 0u; c < p.chunks; ++c) {
+    uint64_t idx = (FA_LAYOUT != 0u) ? ((uint64_t(c) * p.T + t) * p.nh + gh) : (uint64_t(gh) * p.chunks + c);
+    m = max(m, F32(p.part + idx * 130u * 4u).v[0]);
+  }
+  float l = 0.0, acc = 0.0;
+  for (uint c = 0u; c < p.chunks; ++c) {
+    uint64_t idx = (FA_LAYOUT != 0u) ? ((uint64_t(c) * p.T + t) * p.nh + gh) : (uint64_t(gh) * p.chunks + c);
+    F32 Pbuf = F32(p.part + idx * 130u * 4u);
+    float mc = Pbuf.v[0], lc = Pbuf.v[1];
+    if (lc > 0.0 && m > -1e29) {
+      float w = exp2(mc - m);
+      l += lc * w;
+      acc += Pbuf.v[2u + d] * w;
+    }
+  }
+  float val = (l > 0.0) ? (acc / l) : 0.0;
+  if (p.gate != 0u) {
+    uint64_t gBase = p.gate + (uint64_t(t) * p.gateStride + p.gateOff + gh * 128u) * (GATE_OUT_FP16 != 0u ? 2u : 4u);
+    float g = (GATE_OUT_FP16 != 0u) ? float(F16(gBase).v[d]) : F32(gBase).v[d];
+    val *= 1.0 / (1.0 + exp(-g));
+  }
+  uint64_t oBase = p.out_ + (uint64_t(t) * p.nh + gh) * 128u * (GATE_OUT_FP16 != 0u ? 2u : 4u);
+  if (GATE_OUT_FP16 != 0u) F16(oBase).v[d] = float16_t(val);
+  else F32(oBase).v[d] = val;
+}

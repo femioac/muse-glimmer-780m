@@ -1,0 +1,78 @@
+#version 460
+// Fused Muse-Glimmer Post-RMSNorm (epsPost=1e-8) + Residual Add + Optional Next Pre-RMSNorm (epsPre=1e-5):
+//   x[row] += rms_norm(add[row], epsPost) * wPost
+//   if (wNext != 0) xn[row] = rms_norm(x[row], epsPre) * wNext
+// Optional tap copy: if (tapOut != 0) tapOut[row] = x[row] (updated residual for DFlash-2 tap).
+// Grid: (T), local_size_x = 256.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint ADD_FP16 = 0;
+layout(constant_id = 1) const uint NEXT_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, add, wPost, wNext, xn, tapOut;
+  uint n, tapStride;
+  float epsPost, epsPre;
+} p;
+
+shared float red[8];
+
+void main() {
+  uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint n4 = p.n >> 2u;
+  F4 X4 = F4(p.x + uint64_t(row) * p.n * 4u);
+  F4 WP = F4(p.wPost);
+
+  float sPost = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 a;
+    if (ADD_FP16 != 0u) {
+      uvec2 ap = V2U(p.add + uint64_t(row) * p.n * 2u).v[i];
+      a = vec4(unpackHalf2x16(ap.x), unpackHalf2x16(ap.y));
+    } else {
+      a = F4(p.add + uint64_t(row) * p.n * 4u).v[i];
+    }
+    sPost += dot(a, a);
+  }
+  sPost = subgroupAdd(sPost);
+  if (subgroupElect()) red[gl_SubgroupID] = sPost;
+  barrier();
+  float totPost = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+  float invPost = inversesqrt(totPost / float(p.n) + p.epsPost);
+
+  float sNext = 0.0;
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 a;
+    if (ADD_FP16 != 0u) {
+      uvec2 ap = V2U(p.add + uint64_t(row) * p.n * 2u).v[i];
+      a = vec4(unpackHalf2x16(ap.x), unpackHalf2x16(ap.y));
+    } else {
+      a = F4(p.add + uint64_t(row) * p.n * 4u).v[i];
+    }
+    vec4 v = X4.v[i] + a * invPost * WP.v[i];
+    X4.v[i] = v;
+    if (p.tapOut != 0u) F4(p.tapOut + uint64_t(row) * p.tapStride * 4u).v[i] = v;
+    if (p.wNext != 0u) sNext += dot(v, v);
+  }
+
+  if (p.wNext == 0u) return;
+
+  sNext = subgroupAdd(sNext);
+  if (subgroupElect()) red[gl_SubgroupID] = sNext;
+  barrier();
+  float totNext = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+  float invNext = inversesqrt(totNext / float(p.n) + p.epsPre);
+
+  F4 WN = F4(p.wNext);
+  uint64_t xnBase = p.xn + uint64_t(row) * p.n * (NEXT_FP16 != 0u ? 2u : 4u);
+  for (uint i = tid; i < n4; i += 256u) {
+    vec4 y = X4.v[i] * invNext * WN.v[i];
+    if (NEXT_FP16 != 0u) {
+      y = clamp(y, vec4(-65504.0), vec4(65504.0));
+      V2U(xnBase).v[i] = uvec2(packHalf2x16(y.xy), packHalf2x16(y.zw));
+    } else {
+      F4(xnBase).v[i] = y;
+    }
+  }
+}

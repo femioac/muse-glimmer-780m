@@ -1627,6 +1627,10 @@ void Model::inkling_verify_commit(const std::vector<uint32_t> &tokens, uint32_t 
 std::vector<uint32_t> Model::dspark_draft_block(uint32_t anchorTok, uint32_t K,
                                                 std::vector<std::vector<float>> *outLogits,
                                                 bool adaptive) {
+  if (dflash2_) {
+    (void)outLogits;
+    return muse_draft_block(anchorTok, K, adaptive);
+  }
   if (!dspark_) throw sq::Error("dspark not initialized");
   const uint32_t H = ck_.config().hidden;
   std::vector<float> emb(H);
@@ -1635,6 +1639,7 @@ std::vector<uint32_t> Model::dspark_draft_block(uint32_t anchorTok, uint32_t K,
 }
 
 std::map<std::string, double> Model::dspark_timing() const {
+  if (dflash2_) return dflash2_->last_timing();
   return dspark_ ? dspark_->last_timing() : std::map<std::string, double>{};
 }
 

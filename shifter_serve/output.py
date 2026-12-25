@@ -204,3 +204,131 @@ class InklingParser:
                 self._record_tool(self.buf)
             self.buf = ""
         return out
+
+
+MUSE_TAGS = ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>")
+ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+class MuseParser:
+    """Incremental parser for Muse-Glimmer-1.5 recipient-routed segments & ATEM tool calls."""
+
+    def __init__(self, initial_mode="header", tools=None):
+        self.buf = ""
+        self.mode = initial_mode  # header | thinking | content | tool | idle
+        self.recipient = ""
+        self.reasoning = ""
+        self.content = ""
+        self.calls = []
+        self._strings = _string_params(tools)
+
+    def _find_next(self, tags):
+        best_i, best_t = -1, None
+        for tag in tags:
+            i = self.buf.find(tag)
+            if i >= 0 and (best_i < 0 or i < best_i):
+                best_i, best_t = i, tag
+        return best_i, best_t
+
+    def _record_atem(self, raw):
+        for m in ATEM_INVOKE_RE.finditer(raw):
+            name = m.group(1).strip()
+            keep = self._strings.get(name, set())
+            args = {}
+            for p in ATEM_PARAM_RE.finditer(m.group(2)):
+                k, v = p.group(1), p.group(2)
+                if k in keep:
+                    args[k] = v
+                else:
+                    try:
+                        args[k] = json.loads(v)
+                    except ValueError:
+                        args[k] = v
+            self.calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            })
+
+    def feed(self, chunk):
+        self.buf += chunk
+        out = []
+        while self.buf:
+            if self.mode == "idle":
+                i, tag = self._find_next(("<|start|>", "<|eot|>", "<|end_of_text|>"))
+                if i < 0:
+                    cut = _safe_tag_cut(self.buf, MUSE_TAGS)
+                    self.buf = self.buf[cut:]
+                    break
+                self.buf = self.buf[i + len(tag):]
+                if tag == "<|start|>":
+                    self.mode, self.recipient = "header", ""
+            elif self.mode == "header":
+                i, tag = self._find_next(("<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"))
+                if i < 0:
+                    break
+                hdr = self.buf[:i].strip()
+                self.buf = self.buf[i + len(tag):]
+                if tag != "<|message|>":
+                    self.mode = "idle"
+                    continue
+                rec = "user"
+                m = re.search(r"to=([^\s]+)", hdr)
+                if m:
+                    rec = m.group(1).strip()
+                self.recipient = rec
+                if rec == "self":
+                    self.mode = "thinking"
+                elif rec in ("user", "commentary"):
+                    self.mode = "content"
+                else:
+                    self.mode = "tool"
+            elif self.mode in ("thinking", "content"):
+                i, tag = self._find_next(("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>"))
+                kind = "reasoning" if self.mode == "thinking" else "content"
+                if i >= 0:
+                    piece = self.buf[:i]
+                    self.buf = self.buf[i + len(tag):]
+                    if piece:
+                        out.append((kind, piece))
+                        if kind == "reasoning":
+                            self.reasoning += piece
+                        else:
+                            self.content += piece
+                    self.mode = "header" if tag == "<|start|>" else "idle"
+                else:
+                    cut = _safe_tag_cut(self.buf, MUSE_TAGS)
+                    if cut <= 0:
+                        break
+                    piece = self.buf[:cut]
+                    self.buf = self.buf[cut:]
+                    out.append((kind, piece))
+                    if kind == "reasoning":
+                        self.reasoning += piece
+                    else:
+                        self.content += piece
+                    break
+            elif self.mode == "tool":
+                i, tag = self._find_next(("<|eom|>", "<|eot|>", "<|end_of_text|>", "<|start|>"))
+                if i < 0:
+                    break
+                raw = self.buf[:i]
+                self.buf = self.buf[i + len(tag):]
+                self._record_atem(raw)
+                self.mode = "header" if tag == "<|start|>" else "idle"
+        return out
+
+    def finalize(self):
+        out = []
+        if self.buf:
+            if self.mode == "thinking":
+                out.append(("reasoning", self.buf))
+                self.reasoning += self.buf
+            elif self.mode == "content":
+                out.append(("content", self.buf))
+                self.content += self.buf
+            elif self.mode == "tool":
+                self._record_atem(self.buf)
+            self.buf = ""
+        return out

@@ -6,6 +6,7 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint IS_CTX = 0;
+layout(constant_id = 1) const uint RING_CTX = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, qNorm, kNorm, qOut, kOut, vOut;
@@ -59,7 +60,8 @@ void main() {
 
   if (IS_CTX != 0u) {
     uint pos = p.pos0 + t;
-    uint64_t dstOff = (uint64_t(h) * p.strideOut + pos) * D * 2u;
+    uint slot = (RING_CTX != 0u) ? (pos % p.strideOut) : pos;
+    uint64_t dstOff = (uint64_t(h) * p.strideOut + slot) * D * 2u;
     F16(p.kOut + dstOff).v[tid] = float16_t(o0);
     F16(p.kOut + dstOff).v[tid + HALF] = float16_t(o1);
     F32 V = F32(rowBase + uint64_t(kvDim + h * D) * 4u);

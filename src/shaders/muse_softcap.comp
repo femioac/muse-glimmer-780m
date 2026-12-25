@@ -1,0 +1,18 @@
+#version 460
+// Logit scaling + tanh softcap: y[i] = cap * tanh(y[i] * scale / cap)
+// Grid: (ceil(total / 1024)), local_size_x = 256 (vec4 per thread).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t logits;
+  uint total;
+  float scale, invCap, cap;
+} p;
+void main() {
+  uint i4 = gl_GlobalInvocationID.x;
+  if (i4 * 4u >= p.total) return;
+  F4 L4 = F4(p.logits);
+  vec4 v = L4.v[i4] * p.scale;
+  if (p.cap > 0.0) v = tanh(v * p.invCap) * p.cap;
+  L4.v[i4] = v;
+}

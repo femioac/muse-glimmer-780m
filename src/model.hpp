@@ -2,6 +2,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "dflash2.hpp"
 #include "dspark.hpp"
 #include "ple.hpp"
 #include "vision.hpp"
@@ -84,7 +85,8 @@ public:
   bool restore(uint32_t slot);
   const std::vector<float> &current_logits() const { return lastLogits_; }
   bool mtp_enabled() const { return mtpEnabled_; }
-  bool dspark_enabled() const { return dspark_ != nullptr; }
+  bool dspark_enabled() const { return dspark_ != nullptr || dflash2_ != nullptr; }
+  bool dflash2_enabled() const { return dflash2_ != nullptr; }
   uint32_t spec_k() const { return mtpEnabled_ ? opt_.specK : 0u; }
   const std::vector<uint32_t> &mtp_shortlist() const {
     return dspark_ ? dspark_->shortlist() : mtpVocabIds_;
@@ -105,9 +107,10 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
-  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  uint32_t max_verify() const { return isMuse_ ? 16u : (isInkling_ ? 8u : 5u); }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
+  bool is_muse() const { return isMuse_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
@@ -253,6 +256,22 @@ private:
                             std::vector<std::vector<float>> &outLogits);
   void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                            const std::vector<float> &finalLogits, bool mtpHasFirst);
+  // ---- Muse-Glimmer-1.5-30B (52-layer dense + DFlash-2), see muse.cpp
+  void muse_init(const std::filesystem::path &spv);
+  void muse_upload_weights();
+  void muse_alloc_batch();
+  void muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
+                   bool inFp16, bool outFp16, bool swiglu);
+  void muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, uint64_t tapBase,
+                  uint32_t tapStrideFloats);
+  void muse_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits);
+  std::vector<float> muse_step(uint32_t token, int stopAfter);
+  void muse_prefill(const std::vector<uint32_t> &ids);
+  void muse_verify_forward(const std::vector<uint32_t> &tokens,
+                           std::vector<std::vector<float>> &outLogits);
+  void muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
+                          const std::vector<float> &finalLogits);
+  std::vector<uint32_t> muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive);
   void U32Set(uint32_t expert);
   const vk::Pipeline &sq_pipe(const sq::Weight &w);
   const vk::Pipeline &quant_pipe(uint32_t K, bool swiglu = false, bool inFp16 = false);
@@ -287,6 +306,7 @@ private:
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
+  std::unique_ptr<Dflash2Engine> dflash2_;
   std::unique_ptr<ple::EngramTable> pleTable_;
   std::future<void> pleFut_; // early PLE prefetch for the next round (after pleTable_: joined first on destruction)
   uint32_t gdnSpl_ = 4; // verify GDN recurrence: workgroups per head (ENGINE_GDN_SPL)
@@ -294,6 +314,10 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  bool isMuse_ = false;
+  uint32_t museSwaLayers_ = 0;
+  uint32_t museGlobalLayers_ = 0;
+  std::vector<uint32_t> museLayerIdx_;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

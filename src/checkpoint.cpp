@@ -157,7 +157,8 @@ void Checkpoint::parse_header() {
     }
   }
   if (schema != "shifter-ggml-0.1" ||
-      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq" && profile != "qwen4-mapped-sq"))
+      (profile != "qwen35-mapped-sq" && profile != "inkling2-mapped-sq" &&
+       profile != "qwen4-mapped-sq" && profile != "muse-glimmer-mapped-sq"))
     throw Error("unsupported Shifter profile '" + profile + "' / schema '" + schema + "'");
   for (uint64_t i = 0; i < nt; ++i) {
     auto name = c.str();
@@ -174,7 +175,8 @@ void Checkpoint::parse_header() {
 void Checkpoint::parse_map(const std::string &text) {
   json m = json::parse(text);
   const std::string fmt = m["contract"]["format_version"];
-  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1" && fmt != "ggml-qwen4-mapped-0.1") ||
+  if ((fmt != "ggml-qwen35-mapped-0.1" && fmt != "ggml-inkling2-mapped-0.1" &&
+       fmt != "ggml-qwen4-mapped-0.1" && fmt != "ggml-muse-glimmer-mapped-0.1") ||
       m["contract"]["execution_profile"] != "protected-a8")
     throw Error("unsupported model-map contract");
   const json &c = m["model_components"]["text"]["config"];
@@ -185,11 +187,26 @@ void Checkpoint::parse_map(const std::string &text) {
   k.heads = c["num_attention_heads"];
   k.kvHeads = c["num_key_value_heads"];
   k.headDim = c["head_dim"];
+  k.vocab = c["vocab_size"];
+  k.eps = c["rms_norm_eps"].get<float>();
+  if (fmt == "ggml-muse-glimmer-mapped-0.1") {
+    k.intermediate = c["intermediate_size"];
+    k.unpaddedVocab = k.vocab;
+    k.swaWindow = c["sliding_window"];
+    k.ropeTheta = c["rope_theta"].get<float>();
+    k.postNormEps = c.value("post_norm_eps", 1e-8f);
+    k.qkScale = c.value("qk_scale_factor", 1.0f);
+    k.logitScale = c.value("output_multiplier", 1.0f);
+    k.logitSoftcap = c.value("final_logit_softcapping", 0.0f);
+    for (auto &t : c["layer_types"]) {
+      bool swa = (t.get<std::string>() == "sliding_attention");
+      k.isSwa.push_back(swa);
+      k.fullAttention.push_back(!swa);
+    }
+  } else {
   k.experts = c["num_experts"];
   k.topK = c["num_experts_per_tok"];
   k.expertFf = c["moe_intermediate_size"];
-  k.vocab = c["vocab_size"];
-  k.eps = c["rms_norm_eps"].get<float>();
   if (fmt == "ggml-inkling2-mapped-0.1") {
     k.unpaddedVocab = c.value("unpadded_vocab_size", k.vocab);
     k.convKernel = c["sconv_kernel_size"];
@@ -246,6 +263,7 @@ void Checkpoint::parse_map(const std::string &text) {
         for (auto &v : c["ple_head_vocab_sizes"]) k.pleHeadVocabSizes.push_back(v.get<int64_t>());
       }
     }
+  }
   }
 
   for (auto &e : m["storage"]) {
