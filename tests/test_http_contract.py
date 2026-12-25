@@ -391,9 +391,13 @@ class TestTimingsContract(unittest.TestCase):
         body = json.loads(split_response(h.wfile.getvalue())[1])
         self.assertEqual(body["data"][0]["id"], "muse-glimmer-1.5-30b-shi4")
         self.assertEqual(body["data"][0]["max_model_len"], 4096)
+        self.assertEqual(body["data"][0]["context_length"], 4096)
         cm = body["models"][0]
         self.assertEqual(cm["slug"], "muse-glimmer-1.5-30b-shi4")
         self.assertEqual(cm["default_reasoning_level"], "high")
+        self.assertEqual(cm["shell_type"], "shell_command")
+        self.assertEqual(cm["default_reasoning_summary"], "none")
+        self.assertTrue(cm["base_instructions"])
         self.assertEqual([x["effort"] for x in cm["supported_reasoning_levels"]],
                          ["low", "medium", "high", "xhigh"])
         self.assertEqual(cm["context_window"], 4096)

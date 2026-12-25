@@ -5,6 +5,7 @@ import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import unquote
 
 from shifter_serve.engine import ClientGone, Preempted
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
@@ -64,7 +65,7 @@ def api_path(path):
     """Request path without trailing slash; also accepts /chat/completions etc. without /v1
     (some agent clients call the base URL without /v1, as llama-server allows)."""
     p = path.split("?", 1)[0].rstrip("/")
-    if p in ("/models", "/chat/completions", "/completions"):
+    if p in ("/models", "/chat/completions", "/completions") or p.startswith("/models/"):
         p = "/v1" + p
     return p
 
@@ -103,24 +104,34 @@ def model_list_payload(model):
         "slug": model.name,
         "display_name": model.name,
         "description": f"Local {model.name} served by shifter-780m",
-        "default_reasoning_level": default_effort,
-        "supported_reasoning_levels": levels,
-        "shell_type": "default",
         "visibility": "list",
         "supported_in_api": True,
         "priority": 0,
+        "minimal_client_version": "0.0.0",
+        "prefer_websockets": False,
+        "shell_type": "shell_command",
+        "default_reasoning_summary": "none",
+        "default_reasoning_level": default_effort,
+        "supported_reasoning_levels": levels,
+        "support_verbosity": False,
+        "experimental_supported_tools": [],
+        "base_instructions": "You are a helpful coding assistant.",
         "context_window": cap,
         "max_context_window": cap,
         "input_modalities": modalities,
         "supports_reasoning_summaries": True,
         "supports_parallel_tool_calls": True,
-        "support_verbosity": False,
         "truncation_policy": {"mode": "tokens", "limit": 10000},
     }
     openai_entry = {
         "id": model.name,
         "object": "model",
+        "type": "model",
+        "display_name": model.name,
         "owned_by": "local",
+        "context_length": cap,
+        "max_context_length": cap,
+        "max_input_tokens": cap,
         "max_model_len": cap,
         "context_window": cap,
         "default_reasoning_level": default_effort,
@@ -128,7 +139,14 @@ def model_list_payload(model):
         "supports_reasoning_summaries": True,
         "input_modalities": modalities,
     }
-    return {"object": "list", "data": [openai_entry], "models": [codex_entry]}
+    return {
+        "object": "list",
+        "data": [openai_entry],
+        "models": [codex_entry],
+        "has_more": False,
+        "first_id": model.name,
+        "last_id": model.name,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -142,11 +160,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
 
-    def send_json(self, code, obj):
+    def send_json(self, code, obj, extra_headers=None):
         data = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
         self._responded = True
@@ -175,9 +195,19 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
-        if api_path(self.path) == "/v1/models":
+        path = api_path(self.path)
+        if path == "/v1/models":
             self.send_json(200, model_list_payload(self.model))
-        elif api_path(self.path) in ("/health", ""):
+        elif path == "/codex/models.json":
+            self.send_json(200, {"models": model_list_payload(self.model)["models"]})
+        elif path.startswith("/v1/models/"):
+            mid = unquote(path[len("/v1/models/"):])
+            if mid == self.model.name:
+                self.send_json(200, model_list_payload(self.model)["data"][0])
+            else:
+                self.send_json(404, {"error": {"message": f"Model '{mid}' not found",
+                                               "type": "not_found_error", "code": "model_not_found"}})
+        elif path in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
@@ -236,12 +266,14 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             raise ClientGone from e
 
-    def start_stream(self):
+    def start_stream(self, extra_headers=None):
         self._stream_open = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self._stream_started = True
 
@@ -566,9 +598,11 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(resp_body.get("stream"))
         resp_id = "resp_" + uuid.uuid4().hex
         created_at = int(time.time())
+        tool_name_map = responses_api.extract_tool_map(resp_body.get("tools"))
+        ctx_headers = {"X-Model-Context-Length": str(m.engine.capacity)}
         if stream:
-            self.start_stream()
-            emitter = responses_api.ResponsesStream(resp_id, m.name, created_at)
+            self.start_stream(extra_headers=ctx_headers)
+            emitter = responses_api.ResponsesStream(resp_id, m.name, created_at, tool_name_map=tool_name_map)
             for event in emitter.start_events():
                 self.sse_resp(event)
 
@@ -590,7 +624,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_resp_stream()
         else:
             self.send_json(200, responses_api.build_responses_response(
-                resp_id, m.name, created_at, reasoning, content, calls, finish, usage))
+                resp_id, m.name, created_at, reasoning, content, calls, finish, usage,
+                tool_name_map=tool_name_map), extra_headers=ctx_headers)
         if not ephemeral:
             msg = {"role": "assistant", "content": content}
             if reasoning:

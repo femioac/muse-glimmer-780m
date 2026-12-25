@@ -9,6 +9,8 @@ Modeled on llama.cpp's ``server_chat_convert_responses_to_chatcmpl`` and
 ``to_json_oaicompat_resp`` / ``to_json_oaicompat_resp_stream``.
 """
 
+from collections import Counter
+import json
 import time
 import uuid
 
@@ -58,53 +60,219 @@ def _termination(finish):
     return False, None
 
 
-def _convert_responses_tools(tools):
+def _flatten_responses_tools(tools):
     if not isinstance(tools, list):
         raise ValueError("'tools' must be an array of objects")
-    chat_tools = []
+    flat = []
     for tool in tools:
         if not isinstance(tool, dict):
             raise ValueError("'tools' must be an array of objects")
-        if tool.get("type", "") != "function":
-            # Non-function Responses tools have no Chat Completions equivalent.
+        ttype = tool.get("type", "")
+        if ttype == "namespace":
+            raw_ns = tool.get("name")
+            ns = raw_ns if isinstance(raw_ns, str) and raw_ns else None
+            members = tool.get("tools") or []
+            if not isinstance(members, list):
+                raise ValueError("'tools' must be an array of objects")
+            for inner in members:
+                if not isinstance(inner, dict):
+                    raise ValueError("'tools' must be an array of objects")
+                if inner.get("type", "function") != "function":
+                    continue
+                fn = dict(inner["function"]) if isinstance(inner.get("function"), dict) else {
+                    k: v for k, v in inner.items() if k != "type"
+                }
+                if fn.get("name"):
+                    flat.append((fn, ns))
             continue
-        fn = {k: v for k, v in tool.items() if k != "type"}
-        fn.setdefault("strict", True)
-        chat_tools.append({"type": "function", "function": fn})
+        if ttype != "function":
+            continue
+        fn = dict(tool["function"]) if isinstance(tool.get("function"), dict) else {
+            k: v for k, v in tool.items() if k != "type"
+        }
+        if fn.get("name"):
+            flat.append((fn, None))
+
+    counts = Counter(fn["name"] for fn, _ in flat)
+    to_exposed = {}
+    from_exposed = {}
+    chat_tools = []
+    for fn, ns in flat:
+        orig_name = fn["name"]
+        exposed = f"{ns}__{orig_name}" if (ns and counts[orig_name] > 1) else orig_name
+        to_exposed[(ns, orig_name)] = exposed
+        from_exposed[exposed] = (orig_name, ns)
+        if ns:
+            from_exposed.setdefault(f"{ns}.{orig_name}", (orig_name, ns))
+            from_exposed.setdefault(f"{ns}__{orig_name}", (orig_name, ns))
+        fn_out = dict(fn)
+        fn_out["name"] = exposed
+        fn_out.setdefault("strict", True)
+        chat_tools.append({"type": "function", "function": fn_out})
+    return chat_tools, to_exposed, from_exposed
+
+
+def extract_tool_map(tools):
+    """Return {exposed_name: (orig_name, namespace)} for Responses tools."""
+    if not tools:
+        return {}
+    _, _, from_exposed = _flatten_responses_tools(tools)
+    return from_exposed
+
+
+def _convert_responses_tools(tools):
+    chat_tools, _, _ = _flatten_responses_tools(tools)
     return chat_tools
 
 
-def _convert_input_item(item, messages):
+def _convert_tool_choice(tc, to_exposed):
+    if isinstance(tc, str):
+        return "required" if tc == "any" else tc
+    if isinstance(tc, dict):
+        t = tc.get("type")
+        if t == "auto":
+            return "auto"
+        if t in ("any", "required"):
+            return "required"
+        if t == "none":
+            return "none"
+        if t == "function":
+            if isinstance(tc.get("function"), dict) and tc["function"].get("name"):
+                name = tc["function"]["name"]
+                return {"type": "function", "function": {"name": to_exposed.get((None, name), name)}}
+            if tc.get("name"):
+                raw_ns = tc.get("namespace")
+                ns = raw_ns if isinstance(raw_ns, str) and raw_ns else None
+                name = tc["name"]
+                return {"type": "function", "function": {"name": to_exposed.get((ns, name), name)}}
+    return tc
+
+
+def _extract_reasoning_text(item):
+    parts = []
+    for s in item.get("summary") or []:
+        if isinstance(s, dict) and s.get("type") in ("summary_text", "text") and isinstance(s.get("text"), str):
+            parts.append(s["text"])
+    if not parts:
+        raw_content = item.get("content")
+        if isinstance(raw_content, list):
+            for c in raw_content:
+                if isinstance(c, dict) and c.get("type") in ("reasoning_text", "text") and isinstance(c.get("text"), str):
+                    parts.append(c["text"])
+    return "".join(parts)
+
+
+def _convert_input_item(item, messages, to_exposed=None, call_id_to_name=None):
     """Append one Responses input item to ``messages`` (merging into the last
-    assistant message when the item continues it), mirroring llama.cpp's
-    input-item dispatch."""
+    assistant message when the item continues it)."""
+    if isinstance(item, str):
+        messages.append({"role": "user", "content": item})
+        return
     if not isinstance(item, dict):
         raise ValueError("Cannot determine type of 'item'")
+    to_exposed = to_exposed or {}
+    if call_id_to_name is None:
+        call_id_to_name = {}
     merge_prev = bool(messages) and messages[-1].get("role") == "assistant"
-
-    # Only an "Input message" carries item["content"] as a bare string; normalize
-    # it to an array of input_text parts so the array branches below apply.
-    if isinstance(item.get("content"), str):
-        item = dict(item)
-        item["content"] = [{"text": item["content"], "type": "input_text"}]
 
     role = item.get("role")
     itype = item.get("type")
     content = item.get("content")
 
+    if itype == "reasoning":
+        text = _extract_reasoning_text(item)
+        if text:
+            if merge_prev:
+                prev_r = messages[-1].get("reasoning_content") or ""
+                messages[-1]["reasoning_content"] = prev_r + text
+            else:
+                messages.append({"role": "assistant", "content": [], "reasoning_content": text})
+        return
+
+    if itype == "function_call":
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            raise ValueError("Cannot determine type of 'item'")
+        raw_ns = item.get("namespace")
+        ns = raw_ns if isinstance(raw_ns, str) and raw_ns else None
+        exposed_name = to_exposed.get((ns, raw_name), raw_name)
+        call_id = item.get("call_id") or item.get("id") or _new_id("call_")
+        arguments = item.get("arguments")
+        if arguments is None:
+            arguments = "{}"
+        elif not isinstance(arguments, str):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        call_id_to_name[call_id] = exposed_name
+        tool_call = {
+            "function": {"arguments": arguments, "name": exposed_name},
+            "id": call_id,
+            "type": "function",
+        }
+        if merge_prev:
+            prev = messages[-1]
+            if not isinstance(prev.get("tool_calls"), list):
+                prev["tool_calls"] = []
+            prev["tool_calls"].append(tool_call)
+        else:
+            messages.append({"role": "assistant", "tool_calls": [tool_call]})
+        return
+
+    if itype == "function_call_output" and "output" in item:
+        call_id = item.get("call_id") or item.get("id") or ""
+        raw_ns = item.get("namespace")
+        ns = raw_ns if isinstance(raw_ns, str) and raw_ns else None
+        raw_name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else None
+        if raw_name:
+            tool_name = to_exposed.get((ns, raw_name), raw_name)
+        else:
+            tool_name = call_id_to_name.get(call_id) or "unknown"
+        output = item["output"]
+        if isinstance(output, str):
+            out_content = output
+        elif isinstance(output, list):
+            chat_outputs = []
+            for out in output:
+                if not isinstance(out, dict) or "type" not in out:
+                    raise ValueError("Output of tool call missing 'type' field")
+                otype = out["type"]
+                if otype in ("input_text", "text", "output_text"):
+                    out = dict(out)
+                    out["type"] = "text"
+                    chat_outputs.append(out)
+                elif otype in ("input_image", "image_url"):
+                    if "image_url" not in out:
+                        raise ValueError("'image_url' is required")
+                    out = dict(out)
+                    out["type"] = "image_url"
+                    if isinstance(out["image_url"], str):
+                        out["image_url"] = {"url": out["image_url"]}
+                    chat_outputs.append(out)
+                else:
+                    raise ValueError("Output of tool call should be 'Input text' or 'Input image'")
+            out_content = chat_outputs
+        else:
+            out_content = json.dumps(output, ensure_ascii=False)
+        messages.append({"content": out_content, "role": "tool", "tool_call_id": call_id, "name": tool_name})
+        return
+
+    if isinstance(content, str):
+        item = dict(item)
+        content = [{"text": content, "type": "input_text"}]
+        item["content"] = content
+
     if isinstance(content, list) and role in ("user", "system", "developer"):
-        # Input message.
         chat_content = []
         for part in content:
             ptype = part.get("type", "") if isinstance(part, dict) else ""
-            if ptype == "input_text":
+            if ptype in ("input_text", "text"):
                 if not isinstance(part, dict) or "text" not in part:
                     raise ValueError("'Input text' requires 'text'")
                 chat_content.append({"text": part["text"], "type": "text"})
-            elif ptype == "input_image":
+            elif ptype in ("input_image", "image_url"):
                 if not isinstance(part, dict) or "image_url" not in part:
                     raise ValueError("'image_url' is required")
-                chat_content.append({"image_url": {"url": part["image_url"]}, "type": "image_url"})
+                iu = part["image_url"]
+                chat_content.append({"image_url": iu if isinstance(iu, dict) else {"url": iu}, "type": "image_url"})
             elif ptype == "input_file":
                 raise ValueError("'input_file' is not supported at this moment")
             else:
@@ -112,15 +280,12 @@ def _convert_input_item(item, messages):
         msg = {k: v for k, v in item.items() if k not in ("type", "status")}
         msg["content"] = chat_content
         messages.append(msg)
-    elif role == "assistant" and itype == "message":
-        # Output message (assistant text from a previous turn).
+    elif role == "assistant" and itype in ("message", None):
         chat_content = []
-        if isinstance(content, str):
-            chat_content.append({"text": content, "type": "text"})
-        elif isinstance(content, list):
+        if isinstance(content, list):
             for part in content:
                 ptype = part.get("type", "") if isinstance(part, dict) else ""
-                if ptype in ("output_text", "input_text"):
+                if ptype in ("output_text", "input_text", "text"):
                     if not isinstance(part, dict) or "text" not in part:
                         raise ValueError("'Output text' requires 'text'")
                     chat_content.append({"text": part["text"], "type": "text"})
@@ -139,59 +304,21 @@ def _convert_input_item(item, messages):
             msg = {k: v for k, v in item.items() if k not in ("type", "status")}
             msg["content"] = chat_content
             messages.append(msg)
-    elif (itype == "function_call"
-          and all(isinstance(item.get(k), str) for k in ("arguments", "call_id", "name"))):
-        # Function tool call from a previous turn.
-        tool_call = {
-            "function": {"arguments": item["arguments"], "name": item["name"]},
-            "id": item["call_id"],
-            "type": "function",
-        }
-        if merge_prev:
-            prev = messages[-1]
-            if not isinstance(prev.get("tool_calls"), list):
-                prev["tool_calls"] = []
-            prev["tool_calls"].append(tool_call)
-        else:
-            messages.append({"role": "assistant", "tool_calls": [tool_call]})
-    elif itype == "function_call_output" and isinstance(item.get("call_id"), str) and "output" in item:
-        # Function tool call output -> a "tool" role message.
-        output = item["output"]
-        if isinstance(output, str):
-            messages.append({"content": output, "role": "tool", "tool_call_id": item["call_id"]})
-        elif isinstance(output, list):
-            chat_outputs = []
-            for out in output:
-                if not isinstance(out, dict) or "type" not in out:
-                    raise ValueError("Output of tool call missing 'type' field")
-                otype = out["type"]
-                if otype not in ("input_text", "input_image"):
-                    raise ValueError("Output of tool call should be 'Input text' or 'Input image'")
-                out = dict(out)
-                if otype == "input_text":
-                    out["type"] = "text"
-                else:
-                    if "image_url" not in out:
-                        raise ValueError("'image_url' is required")
-                    out["type"] = "image_url"
-                    out["image_url"] = {"url": out["image_url"]}
-                chat_outputs.append(out)
-            messages.append({"content": chat_outputs, "role": "tool", "tool_call_id": item["call_id"]})
-        else:
-            raise ValueError("Cannot determine type of 'item'")
-    elif itype == "reasoning" and isinstance(item.get("summary"), list):
-        # Reasoning item from a previous turn.
-        if not isinstance(content, list):
-            raise ValueError("item['content'] is not an array")
-        if not content:
-            raise ValueError("item['content'] is empty")
-        if not isinstance(content[0], dict) or "text" not in content[0]:
-            raise ValueError("item['content']['text'] is not a string")
-        text = content[0]["text"]
-        if merge_prev:
-            messages[-1]["reasoning_content"] = text
-        else:
-            messages.append({"role": "assistant", "content": [], "reasoning_content": text})
+    elif role == "tool":
+        call_id = item.get("tool_call_id") or item.get("call_id") or ""
+        raw_name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else None
+        tool_name = to_exposed.get((None, raw_name), raw_name) if raw_name else (call_id_to_name.get(call_id) or "unknown")
+        chat_content = []
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("input_text", "text", "output_text") and "text" in part:
+                    chat_content.append({"text": part["text"], "type": "text"})
+        messages.append({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": tool_name,
+            "content": chat_content if len(chat_content) != 1 else chat_content[0]["text"],
+        })
     else:
         raise ValueError("Cannot determine type of 'item'")
 
@@ -208,25 +335,32 @@ def responses_to_chat(body):
     chat_body.pop("input", None)
     messages = []
 
+    to_exposed = {}
+    if "tools" in body:
+        chat_tools, to_exposed, _ = _flatten_responses_tools(body["tools"])
+        chat_body.pop("tools", None)
+        if chat_tools:
+            chat_body["tools"] = chat_tools
+
+    if "tool_choice" in body:
+        chat_body["tool_choice"] = _convert_tool_choice(body["tool_choice"], to_exposed)
+
     if "instructions" in body:
-        messages.append({"role": "system", "content": body["instructions"]})
+        instructions = body["instructions"]
+        if isinstance(instructions, str) and instructions:
+            messages.append({"role": "system", "content": instructions})
         chat_body.pop("instructions", None)
 
+    call_id_to_name = {}
     if isinstance(input_value, str):
         messages.append({"role": "user", "content": input_value})
     elif isinstance(input_value, list):
         for item in input_value:
-            _convert_input_item(item, messages)
+            _convert_input_item(item, messages, to_exposed=to_exposed, call_id_to_name=call_id_to_name)
     else:
         raise ValueError("'input' must be a string or array of objects")
 
     chat_body["messages"] = messages
-
-    if "tools" in body:
-        chat_tools = _convert_responses_tools(body["tools"])
-        chat_body.pop("tools", None)
-        if chat_tools:
-            chat_body["tools"] = chat_tools
 
     if "max_output_tokens" in body:
         chat_body.pop("max_output_tokens", None)
@@ -234,7 +368,7 @@ def responses_to_chat(body):
 
     if "reasoning" in body:
         reasoning = body["reasoning"]
-        if isinstance(reasoning, dict) and "effort" in reasoning:
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
             chat_body["reasoning_effort"] = reasoning["effort"]
         chat_body.pop("reasoning", None)
 
@@ -267,7 +401,13 @@ def responses_to_chat(body):
     return chat_body
 
 
-def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage):
+def _resolve_output_tool(name, tool_name_map):
+    if tool_name_map and name in tool_name_map:
+        return tool_name_map[name]
+    return name, None
+
+
+def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage, tool_name_map=None):
     """Assemble the non-streaming Responses object."""
     calls = calls or []
     incomplete, incomplete_details = _termination(finish)
@@ -298,14 +438,18 @@ def build_responses_response(resp_id, model, created_at, reasoning, content, cal
     for i, call in enumerate(calls):
         call_incomplete = incomplete and i + 1 == len(calls)
         raw = _split_call_id(call["id"])
-        output.append({
+        orig_name, namespace = _resolve_output_tool(call["function"]["name"], tool_name_map)
+        fc_item = {
             "id": "fc_" + raw,
             "type": "function_call",
             "status": "incomplete" if call_incomplete else "completed",
             "arguments": call["function"]["arguments"],
             "call_id": "call_" + raw,
-            "name": call["function"]["name"],
-        })
+            "name": orig_name,
+        }
+        if namespace:
+            fc_item["namespace"] = namespace
+        output.append(fc_item)
 
     return {
         "completed_at": completed_at,
@@ -327,10 +471,11 @@ class ResponsesStream:
     layer writes them as ``event: <type>`` + ``data: <json>`` SSE frames.
     """
 
-    def __init__(self, resp_id, model, created_at):
+    def __init__(self, resp_id, model, created_at, tool_name_map=None):
         self.resp_id = resp_id
         self.model = model
         self.created_at = created_at
+        self.tool_name_map = tool_name_map or {}
         self.reasoning_id = _new_id("rs_")
         self.message_id = _new_id("msg_")
         self._reasoning_started = False
@@ -384,6 +529,10 @@ class ResponsesStream:
         output_index = 0
 
         if reasoning:
+            if not self._reasoning_started:
+                events.append({"type": "response.output_item.added", "output_index": output_index, "item": {
+                    "id": self.reasoning_id, "summary": [], "type": "reasoning",
+                    "content": [], "encrypted_content": "", "status": "in_progress"}})
             item = {
                 "id": self.reasoning_id, "summary": [], "type": "reasoning",
                 "content": [{"text": reasoning, "type": "reasoning_text"}],
@@ -396,6 +545,13 @@ class ResponsesStream:
 
         if content:
             idx = output_index
+            if not self._content_started:
+                events.append({"type": "response.output_item.added", "output_index": idx, "item": {
+                    "content": [], "id": self.message_id, "role": "assistant",
+                    "status": "in_progress", "type": "message"}})
+                events.append({"type": "response.content_part.added", "item_id": self.message_id,
+                               "output_index": idx, "content_index": 0,
+                               "part": {"type": "output_text", "text": ""}})
             events.append({"type": "response.output_text.done", "item_id": self.message_id,
                            "output_index": idx, "content_index": 0, "text": content})
             content_part = {"type": "output_text", "annotations": [], "logprobs": [], "text": content}
@@ -417,20 +573,31 @@ class ResponsesStream:
             raw = _split_call_id(call["id"])
             item_id = "fc_" + raw
             idx = output_index
-            events.append({"type": "response.output_item.added", "output_index": idx, "item": {
+            orig_name, namespace = _resolve_output_tool(call["function"]["name"], self.tool_name_map)
+            added_item = {
                 "id": item_id, "arguments": "", "call_id": "call_" + raw,
-                "name": call["function"]["name"], "type": "function_call", "status": "in_progress"}})
+                "name": orig_name, "type": "function_call", "status": "in_progress",
+            }
+            if namespace:
+                added_item["namespace"] = namespace
+            events.append({"type": "response.output_item.added", "output_index": idx, "item": added_item})
+            args_str = call["function"]["arguments"]
+            if args_str:
+                events.append({"type": "response.function_call_arguments.delta", "item_id": item_id,
+                               "output_index": idx, "delta": args_str})
             if not call_incomplete:
                 events.append({"type": "response.function_call_arguments.done", "item_id": item_id,
-                               "output_index": idx, "arguments": call["function"]["arguments"]})
+                               "output_index": idx, "arguments": args_str})
             item = {
                 "id": item_id,
                 "type": "function_call",
                 "status": "incomplete" if call_incomplete else "completed",
-                "arguments": call["function"]["arguments"],
+                "arguments": args_str,
                 "call_id": "call_" + raw,
-                "name": call["function"]["name"],
+                "name": orig_name,
             }
+            if namespace:
+                item["namespace"] = namespace
             events.append({"type": "response.output_item.done", "output_index": idx, "item": item})
             output.append(item)
             output_index += 1

@@ -123,7 +123,60 @@ class ResponsesToChatTest(unittest.TestCase):
         chat = responses_api.responses_to_chat(body)
         self.assertEqual(chat["tools"],
                          [{"type": "function", "function": {
-                             "function": {"name": "f", "parameters": {}}, "strict": True}}])
+                             "name": "f", "parameters": {}, "strict": True}}])
+
+    def test_namespace_tools_and_goal_items(self):
+        req_tools = [
+            {
+                "type": "namespace",
+                "name": "goals",
+                "description": "Goal tools",
+                "tools": [{"type": "function", "name": "update_goal", "description": "Update",
+                           "parameters": {"type": "object", "properties": {"status": {"type": "string"}}}}],
+            },
+            {"type": "namespace", "name": "alpha", "tools": [{"type": "function", "name": "ping", "parameters": {}}]},
+            {"type": "namespace", "name": "beta", "tools": [{"type": "function", "name": "ping", "parameters": {}}]},
+        ]
+        chat = responses_api.responses_to_chat({
+            "input": [
+                {"type": "reasoning", "id": "rs_1", "summary": [], "content": None},
+                {"type": "reasoning", "id": "rs_2", "summary": [{"type": "summary_text", "text": "plan"}]},
+                {"type": "function_call", "call_id": "c1", "namespace": "alpha", "name": "ping", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "pong"},
+                {"type": "function_call_output", "id": "fco_1", "name": "goal_objective", "namespace": "agent",
+                 "output": "finish task"},
+            ],
+            "tools": req_tools,
+        })
+        self.assertEqual([t["function"]["name"] for t in chat["tools"]],
+                         ["update_goal", "alpha__ping", "beta__ping"])
+        self.assertEqual(chat["messages"][0]["reasoning_content"], "plan")
+        self.assertEqual(chat["messages"][0]["tool_calls"][0]["function"]["name"], "alpha__ping")
+        self.assertEqual(chat["messages"][1],
+                         {"content": "pong", "role": "tool", "tool_call_id": "c1", "name": "alpha__ping"})
+        self.assertEqual(chat["messages"][2],
+                         {"content": "finish task", "role": "tool", "tool_call_id": "fco_1", "name": "goal_objective"})
+
+    def test_namespace_tool_call_roundtrip_nonstream_and_stream(self):
+        req_tools = [{
+            "type": "namespace",
+            "name": "goals",
+            "tools": [{"type": "function", "name": "update_goal", "parameters": {"type": "object"}}],
+        }]
+        markup = "<tool_call>\n<function=update_goal>\n<parameter=status>\ncomplete\n</parameter>\n</function>\n</tool_call>"
+        head, body_bytes = split_response(post_responses(
+            {"input": "done", "tools": req_tools}, model=make_responses_model([markup])))
+        self.assertIn(b"X-Model-Context-Length: 4096", head)
+        payload = json.loads(body_bytes)
+        fc = [o for o in payload["output"] if o["type"] == "function_call"][0]
+        self.assertEqual((fc["name"], fc.get("namespace")), ("update_goal", "goals"))
+
+        frames = resp_sse_frames(post_responses(
+            {"input": "done", "tools": req_tools, "stream": True}, model=make_responses_model([markup])))
+        added = [p["item"] for t, p in frames if t == "response.output_item.added" and p["item"]["type"] == "function_call"]
+        done = [p["item"] for t, p in frames if t == "response.output_item.done" and p["item"]["type"] == "function_call"]
+        self.assertEqual((added[0]["name"], added[0].get("namespace")), ("update_goal", "goals"))
+        self.assertEqual((done[0]["name"], done[0].get("namespace")), ("update_goal", "goals"))
 
     def test_max_output_tokens_becomes_max_tokens(self):
         chat = responses_api.responses_to_chat({"input": "hi", "max_output_tokens": 128})
