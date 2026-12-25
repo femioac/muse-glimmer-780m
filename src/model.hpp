@@ -76,7 +76,7 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
-  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
+  uint64_t kv_row_bytes() const { return (isMuse_ || kvQ8_) ? kvElemBytes_ : 512u; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -271,6 +271,7 @@ private:
   void muse_prefill(const std::vector<uint32_t> &ids);
   void muse_verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits);
+  void muse_flush_dflash2_commit();
   void muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits);
   std::vector<uint32_t> muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive,
@@ -307,6 +308,8 @@ private:
   vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
+  uint32_t musePendingDflashT_ = 0;
+  uint32_t musePendingDflashPos_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<Dflash2Engine> dflash2_;
@@ -333,6 +336,7 @@ private:
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
+  uint32_t museKvMode_ = 0;        // Muse global KV: 0=FP16 (256B), 1=Q8 (136B), 2=Q4-g32 (80B)
   uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
@@ -375,8 +379,10 @@ private:
  public:
   std::vector<float> lastMixer_; // layer_once: attention/GDN output
  private:
-  // Embedding stays on the host: one INT8 row per token.
+  // Embedding stays on the host: one INT8 or FQ4-G256 row per token.
   const uint8_t *embed_ = nullptr;
+  const uint32_t *embedScaleOff_ = nullptr;
+  bool embedIsFq4_ = false;
   std::vector<float> embedScaleOut_, embedScaleIn_;
 };
 

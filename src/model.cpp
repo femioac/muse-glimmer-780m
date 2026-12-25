@@ -68,7 +68,9 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   isMuse_ = (c.modelType == "muse_glimmer_text");
   if (isMuse_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
-      auto cand = gguf.parent_path() / "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf";
+      const bool fq4 = ck_.weight("lm_head").codec == sq::Codec::FQ4;
+      auto cand = gguf.parent_path() / (fq4 ? "Muse-Glimmer-1.5-30B-DFlash2-FQ4.gguf"
+                                            : "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf");
       if (std::filesystem::exists(cand)) opt_.draft = cand;
     }
     muse_init(spv);
@@ -568,6 +570,7 @@ void Model::reset() {
     qwen4_reset();
     return;
   }
+  musePendingDflashT_ = 0;
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
@@ -895,6 +898,46 @@ void Model::embed_token(uint32_t token, float *dst) const {
   if (token >= c.vocab)
     throw sq::Error("token id out of range");
   const uint32_t H = c.hidden;
+  if (embedIsFq4_) {
+    auto f16_to_f32 = [](uint16_t h) -> float {
+      uint32_t s = uint32_t(h & 0x8000u) << 16;
+      uint32_t e = (h >> 10) & 0x1Fu;
+      uint32_t m = h & 0x3FFu;
+      uint32_t u;
+      if (e == 0u) {
+        if (m == 0u) u = s;
+        else {
+          e = 1u;
+          while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+          m &= 0x3FFu;
+          u = s | ((e + 112u) << 23) | (m << 13);
+        }
+      } else if (e == 31u) {
+        u = s | 0x7F800000u | (m << 13);
+      } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    const uint32_t nGroups = H >> 8u;
+    const uint8_t *packed = embed_ + uint64_t(token) * (H >> 1u);
+    const uint32_t *soRow = embedScaleOff_ + uint64_t(token) * nGroups;
+    for (uint32_t g = 0; g < nGroups; ++g) {
+      uint32_t pair = soRow[g];
+      float sc = f16_to_f32(uint16_t(pair & 0xFFFFu));
+      float off = f16_to_f32(uint16_t(pair >> 16u));
+      const uint8_t *pg = packed + g * 128u;
+      float *dg = dst + g * 256u;
+      for (uint32_t j = 0; j < 128u; ++j) {
+        uint8_t b = pg[j];
+        dg[2u * j + 0u] = (float(b & 0x0Fu) + off) * sc;
+        dg[2u * j + 1u] = (float(b >> 4u) + off) * sc;
+      }
+    }
+    return;
+  }
   const int8_t *row = reinterpret_cast<const int8_t *>(embed_) + uint64_t(token) * H;
   const float so = embedScaleOut_[token];
   for (uint32_t k = 0; k < H; ++k)
@@ -1104,6 +1147,7 @@ uint32_t Model::mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainH
 }
 
 void Model::snapshot(uint32_t slot, bool saveKv) {
+  muse_flush_dflash2_commit();
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
@@ -1197,6 +1241,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
 bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
+  musePendingDflashT_ = 0;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;

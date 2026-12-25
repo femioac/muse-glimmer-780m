@@ -19,6 +19,7 @@ int codec_bits(Codec c) {
   case Codec::SQ5: return 5;
   case Codec::SQ6: return 6;
   case Codec::SHI4P: return 4;
+  case Codec::FQ4: return 4;
   case Codec::I8: return 8;
   default: return 0;
   }
@@ -31,6 +32,7 @@ std::size_t row_bytes(Codec c, uint64_t k) {
   case Codec::SQ6: return k / 32 * (4 * codec_bits(c) + 1);
   case Codec::I8: return k;
   case Codec::SHI4P: return k / 2;
+  case Codec::FQ4: return k / 2;
   case Codec::BF16: return k * 2;
   case Codec::F32: return k * 4;
   default: throw Error("row_bytes: unsupported codec");
@@ -48,6 +50,7 @@ Codec parse_codec(const std::string &s) {
   if (s == "sq5-g8-a1s1-v1") return Codec::SQ5;
   if (s == "sq6-g8-a1s1-v1") return Codec::SQ6;
   if (s == "shi4-g8-planar-v1") return Codec::SHI4P;
+  if (s == "fq4-g256-v1") return Codec::FQ4;
   if (s == "resource") return Codec::Resource;
   throw Error("unsupported codec " + s);
 }
@@ -310,6 +313,14 @@ void Checkpoint::parse_map(const std::string &text) {
       if (q["bits"] != 4 || q["group"] != 8 || q["append_bits"] != 4 || q["shift_bits"] != 0 ||
           q["saturation"] != "int8" || q["layout"] != "planar" || x.corrections.empty())
         throw Error("unsupported SHI4 layout on " + x.name);
+    } else if (x.codec == Codec::FQ4) {
+      if (w.contains("quantization")) {
+        auto &q = w["quantization"];
+        if (q["bits"] != 4 || q["group"] != 256)
+          throw Error("unsupported FQ4 layout on " + x.name);
+      }
+      if (x.outputScale.empty())
+        throw Error("FQ4 weight missing scale_off on " + x.name);
     } else if (w.contains("quantization")) {
       auto &q = w["quantization"];
       if (q["group"] != 8 || q["append_bits"] != 1 || q["shift_bits"] != 1 ||

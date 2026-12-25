@@ -15,9 +15,12 @@ namespace eng {
 namespace {
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct QuantWidePush { uint64_t x, signs, scaleIn, out; uint32_t K, xStride, outStride; };
+struct QuantFq4Push { uint64_t x, out; uint32_t K, xStride, outStride; };
 struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
+struct GemvFq4Push { uint64_t w, scaleOff, a8, out; uint32_t K, rows, rowBase, a8Stride, outStride; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct GemmShi4M16Push { uint64_t w, corr, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
+struct GemmFq4Push { uint64_t w, scaleOff, a8, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
 struct GemmI8M16Push { uint64_t w, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
@@ -73,8 +76,15 @@ void Model::muse_init(const std::filesystem::path &spv) {
   pipe_["quant_6656_h"] = mk("quant", sizeof(QuantPush), {6656u / 16u, 0u, 1u, 512u, 4u});
   pipe_["quant_swiglu_19968"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 0u});
   pipe_["quant_swiglu_19968_h"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 1u});
+  pipe_["quant_fq4_4096"] = mk("quant_fq4", sizeof(QuantFq4Push), {256u, 1u, 0u, 0u});
+  pipe_["quant_fq4_4096_h"] = mk("quant_fq4", sizeof(QuantFq4Push), {256u, 1u, 0u, 1u});
+  pipe_["quant_fq4_6656"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 1u, 0u, 0u});
+  pipe_["quant_fq4_6656_h"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 1u, 0u, 1u});
+  pipe_["quant_fq4_swiglu_19968"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 3u, 1u, 0u});
+  pipe_["quant_fq4_swiglu_19968_h"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 3u, 1u, 1u});
 
   pipe_["shi4_32"] = mk("gemv_shi4", sizeof(GemvShi4Push), {32u});
+  pipe_["gemv_fq4"] = mk("gemv_fq4", sizeof(GemvFq4Push));
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
 
   pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16_k256", sizeof(GemmShi4M16Push), {0u, Rec4k});
@@ -83,6 +93,18 @@ void Model::muse_init(const std::filesystem::path &spv) {
   pipe_["shi4_m16_6656_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec6k});
   pipe_["shi4_m16_19968"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec20k});
   pipe_["shi4_m16_19968_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec20k});
+  pipe_["fq4_m16_4096"] = mk("gemm_fq4_m16_k256", sizeof(GemmFq4Push), {0u, Rec4k});
+  pipe_["fq4_m16_4096_h"] = mk("gemm_fq4_m16_k256", sizeof(GemmFq4Push), {1u, Rec4k});
+  pipe_["fq4_m16_6656"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {0u, Rec6k});
+  pipe_["fq4_m16_6656_h"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {1u, Rec6k});
+  pipe_["fq4_m16_19968"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {0u, Rec20k});
+  pipe_["fq4_m16_19968_h"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {1u, Rec20k});
+  pipe_["fq4_m64_4096"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {0u, Rec4k});
+  pipe_["fq4_m64_4096_h"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {1u, Rec4k});
+  pipe_["fq4_m64_6656"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {0u, Rec6k});
+  pipe_["fq4_m64_6656_h"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {1u, Rec6k});
+  pipe_["fq4_m64_19968"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {0u, Rec20k});
+  pipe_["fq4_m64_19968_h"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {1u, Rec20k});
   pipe_["i8_m16_6656"] = mk("gemm_i8_m16", sizeof(GemmI8M16Push), {0u, Rec6k});
 
   pipe_["shi4_m128_4096"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec4k});
@@ -103,18 +125,21 @@ void Model::muse_init(const std::filesystem::path &spv) {
   pipe_["muse_prep_h"] = mk("muse_attn_prep", sizeof(MusePrepPush), {1u, 0u});
   pipe_["muse_prep_q8"] = mk("muse_attn_prep", sizeof(MusePrepPush), {0u, 1u});
   pipe_["muse_prep_h_q8"] = mk("muse_attn_prep", sizeof(MusePrepPush), {1u, 1u});
+  pipe_["muse_prep_q4"] = mk("muse_attn_prep", sizeof(MusePrepPush), {0u, 2u});
+  pipe_["muse_prep_h_q4"] = mk("muse_attn_prep", sizeof(MusePrepPush), {1u, 2u});
 
-  pipe_["muse_fa"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 0u, 0u});
-  pipe_["muse_fa_h"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 0u, 0u});
-  pipe_["muse_fa_s"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 1u, 0u});
-  pipe_["muse_fa_s_h"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 1u, 0u});
-  pipe_["muse_fa_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 0u, 1u});
-  pipe_["muse_fa_h_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 0u, 1u});
-  pipe_["muse_fa_s_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 1u, 1u});
-  pipe_["muse_fa_s_h_q8"] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 1u, 1u});
-
-  pipe_["muse_dec"] = mk("muse_attn_dec", sizeof(MuseDecPush), {0u});
-  pipe_["muse_dec_q8"] = mk("muse_attn_dec", sizeof(MuseDecPush), {1u});
+  for (uint32_t km = 0u; km <= 2u; ++km) {
+    const std::string ks = (km == 0u) ? "" : (km == 1u ? "_q8" : "_q4");
+    pipe_["muse_fa" + ks] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 0u, km});
+    pipe_["muse_fa_h" + ks] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 0u, km});
+    pipe_["muse_fa_s" + ks] = mk("muse_attn_fa", sizeof(MuseFaPush), {0u, 1u, km});
+    pipe_["muse_fa_s_h" + ks] = mk("muse_attn_fa", sizeof(MuseFaPush), {1u, 1u, km});
+    pipe_["muse_fa16" + ks] = mk("muse_attn_fa_h16", sizeof(MuseFaPush), {0u, 0u, km});
+    pipe_["muse_fa16_h" + ks] = mk("muse_attn_fa_h16", sizeof(MuseFaPush), {1u, 0u, km});
+    pipe_["muse_fa16_s" + ks] = mk("muse_attn_fa_h16", sizeof(MuseFaPush), {0u, 1u, km});
+    pipe_["muse_fa16_s_h" + ks] = mk("muse_attn_fa_h16", sizeof(MuseFaPush), {1u, 1u, km});
+    pipe_["muse_dec" + ks] = mk("muse_attn_dec", sizeof(MuseDecPush), {km});
+  }
   pipe_["muse_merge_dec"] = mk("muse_attn_merge", sizeof(MuseMergePush), {0u, 0u});
   pipe_["muse_merge_fa"] = mk("muse_attn_merge", sizeof(MuseMergePush), {0u, 1u});
   pipe_["muse_merge_fa_h"] = mk("muse_attn_merge", sizeof(MuseMergePush), {1u, 1u});
@@ -137,12 +162,19 @@ void Model::muse_init(const std::filesystem::path &spv) {
   const uint64_t swaLayerBytes = 2ull * c.kvHeads * MuseSwaCap * c.headDim * 2ull;
   state_ = gpu_.alloc(uint64_t(swaCount) * swaLayerBytes, "muse swa kv");
 
-  // Global NoPE layers live in `kv_` (sparse virtual paged, FP16 256B/row or Q8 136B/row).
-  if (const char *kq = std::getenv("ENGINE_KV_Q8"); kq && kq[0] == '1') {
+  // Global NoPE layers live in `kv_` (sparse virtual paged: Q4-g32 80B/row, Q8 136B/row, or FP16 256B/row).
+  if (const char *kq4 = std::getenv("ENGINE_KV_Q4"); kq4 && kq4[0] == '1') {
+    museKvMode_ = 2u;
+    kvQ8_ = true;
+    kvElemBytes_ = 80u;
+    kvSlabTokens_ = 4096u; // 4096 * 80 = 5 * 64 KiB
+  } else if (const char *kq = std::getenv("ENGINE_KV_Q8"); kq && kq[0] == '1') {
+    museKvMode_ = 1u;
     kvQ8_ = true;
     kvElemBytes_ = 136u;
     kvSlabTokens_ = 8192u; // 8192 * 136 = 17 * 64 KiB
   } else {
+    museKvMode_ = 0u;
     kvQ8_ = false;
     kvElemBytes_ = 256u;
     kvSlabTokens_ = 1024u; // 1024 * 256 = 4 * 64 KiB
@@ -193,7 +225,7 @@ void Model::muse_init(const std::filesystem::path &spv) {
     const auto &lm = ck_.weight("lm_head");
     dflash2_ = std::make_unique<Dflash2Engine>(
         opt_.draft, spv, gpu_, addr(lm.core), addr(lm.outputScale),
-        c.logitScale, c.logitSoftcap, opt_.chunk, opt_.verbose);
+        lm.codec == sq::Codec::FQ4, c.logitScale, c.logitSoftcap, opt_.chunk, opt_.verbose);
     dflash2_->set_timing(opt_.timing);
     mtpEnabled_ = true;
     if (opt_.specK == 0u) opt_.specK = dflash2_->max_draft();
@@ -207,8 +239,14 @@ void Model::muse_init(const std::filesystem::path &spv) {
 
   auto emb = ck_.weight("token_embd");
   embed_ = ck_.tensor(emb.core).data;
-  embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
-  embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  if (emb.codec == sq::Codec::FQ4) {
+    embedIsFq4_ = true;
+    embedScaleOff_ = reinterpret_cast<const uint32_t *>(ck_.tensor(emb.outputScale).data);
+  } else {
+    embedIsFq4_ = false;
+    embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+    embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  }
 
   reset();
   if (opt_.verbose)
@@ -278,7 +316,7 @@ void Model::muse_alloc_batch() {
     at += (bytes + 255ull) & ~255ull;
   };
   breg("x", B * H * 4ull);
-  breg("xn", B * H * 2ull);        // FP16 pre-norm handoff (or FP32 for small verify <= 16)
+  breg("xn", B * H * 4ull);        // FP16 pre-norm handoff, or FP32 on final output_norm for full chunk
   breg("xn32", MuseMaxVerify * H * 4ull);
   breg("a8", B * Rec20k);
   breg("qkvg", B * qkvGateW * 2ull); // FP16
@@ -296,6 +334,28 @@ void Model::muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, u
   const uint32_t K = uint32_t(w.k), N = uint32_t(w.n);
   const uint32_t stride = muse_a8_stride(K);
   const uint64_t a8 = (T == 1u) ? (scratch_.address + off_["a8"]) : (batch_.address + boff_["a8"]);
+  if (w.codec == sq::Codec::FQ4) {
+    QuantFq4Push qp{inAddr, a8, K, swiglu ? (2u * K) : K, stride};
+    std::string qk = (K == 19968u) ? "quant_fq4_swiglu_19968" : ("quant_fq4_" + std::to_string(K));
+    if (inFp16) qk += "_h";
+    gpu_.dispatch(pipe_.at(qk), qp, T);
+    gpu_.barrier();
+    if (T == 1u) {
+      GemvFq4Push gp{addr(w.core), addr(w.outputScale), a8, outAddr, K, N, 0u, stride, N};
+      gpu_.dispatch(pipe_.at("gemv_fq4"), gp, (N + 3u) / 4u);
+    } else if (T <= 16u) {
+      GemmFq4Push gp{addr(w.core), addr(w.outputScale), a8, outAddr, K, N, 0u, T, N, 0u};
+      std::string pk = "fq4_m16_" + std::to_string(K) + (outFp16 ? "_h" : "");
+      const uint32_t tn = (K == 4096u) ? 32u : 64u;
+      gpu_.dispatch(pipe_.at(pk), gp, (N + tn - 1u) / tn, 1u);
+    } else {
+      GemmFq4Push gp{addr(w.core), addr(w.outputScale), a8, outAddr, K, N, 0u, T, N, 0u};
+      std::string pk = "fq4_m64_" + std::to_string(K) + (outFp16 ? "_h" : "");
+      gpu_.dispatch(pipe_.at(pk), gp, (N + 127u) / 128u, (T + 63u) / 64u);
+    }
+    gpu_.barrier();
+    return;
+  }
   const uint64_t signs = w.rotated ? addr(w.signs) : 0ull;
   const uint64_t scaleIn = w.inputScale.empty() ? 0ull : addr(w.inputScale);
 
@@ -363,7 +423,7 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
   const uint32_t lidx = museLayerIdx_[i];
   uint64_t kc = 0, vc = 0;
   uint32_t kvCap = 0;
-  bool useQ8 = false;
+  uint32_t kvMode = 0u;
   if (isSwa) {
     const uint64_t layerBytes = 2ull * c.kvHeads * MuseSwaCap * c.headDim * 2ull;
     kc = state_.address + uint64_t(lidx) * layerBytes;
@@ -374,14 +434,14 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
     kc = kv_.address + uint64_t(lidx) * 2ull * halfBytes;
     vc = kc + halfBytes;
     kvCap = opt_.capacity;
-    useQ8 = kvQ8_;
+    kvMode = museKvMode_;
   }
+  const std::string kvSuf = (kvMode == 0u) ? "" : (kvMode == 1u ? "_q8" : "_q4");
   MusePrepPush pp{R("qkvg"), R("qh"), kc, vc, c.heads, c.kvHeads, pos0, kvCap,
                   isSwa ? c.swaWindow : 0u, qkvGateW, isSwa ? 1u : 0u,
                   c.eps, c.ropeTheta, c.qkScale};
-  const char *prepPipe = fp16 ? (useQ8 ? "muse_prep_h_q8" : "muse_prep_h")
-                              : (useQ8 ? "muse_prep_q8" : "muse_prep");
-  gpu_.dispatch(pipe_.at(prepPipe), pp, c.heads + 2u * c.kvHeads, T);
+  gpu_.dispatch(pipe_.at(std::string(fp16 ? "muse_prep_h" : "muse_prep") + kvSuf), pp,
+                c.heads + 2u * c.kvHeads, T);
   gpu_.barrier();
   stamp("attn.prep");
 
@@ -392,7 +452,7 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
     const uint32_t chunks = (nKeys + AttnChunk - 1u) / AttnChunk;
     MuseDecPush dp{R("qh"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, kvCap,
                    isSwa ? c.swaWindow : 0u, chunks};
-    gpu_.dispatch(pipe_.at(useQ8 ? "muse_dec_q8" : "muse_dec"), dp, c.kvHeads, chunks);
+    gpu_.dispatch(pipe_.at("muse_dec" + kvSuf), dp, c.kvHeads, chunks);
     gpu_.barrier();
     MuseMergePush mp{R("part"), R("qkvg"), R("attn_o"), c.heads, 1u, chunks, qkvGateW, gateOff};
     gpu_.dispatch(pipe_.at("muse_merge_dec"), mp, c.heads, 1u);
@@ -407,18 +467,22 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
       splits = std::min<uint32_t>(16u, std::max<uint32_t>(2u, nkb / 4u));
       kbPer = (nkb + splits - 1u) / splits;
     }
+    // For Global layers exceeding L2 (>= 8K ctx) at verify/small-T, use 16-wave merged-group FA (reads KV once).
+    const bool useH16 = (!isSwa && pos0 >= 8192u && T <= 64u) && !std::getenv("ENGINE_NO_FA16");
+    const uint32_t gy = useH16 ? c.kvHeads : (c.kvHeads * 2u);
+    const std::string faPref = useH16 ? "muse_fa16" : "muse_fa";
     if (splits > 1u) {
       MuseFaPush fp{R("qh"), kc, vc, R("qkvg"), R("attn_o"), R("part"),
                     c.heads, c.kvHeads, pos0, kvCap, T, isSwa ? c.swaWindow : 0u, qkvGateW, gateOff, kbPer, 0u};
-      gpu_.dispatch(pipe_.at(useQ8 ? "muse_fa_s_h_q8" : "muse_fa_s_h"), fp, (T + 15u) / 16u, c.kvHeads * 2u, splits);
+      gpu_.dispatch(pipe_.at(faPref + (fp16 ? "_s_h" : "_s") + kvSuf), fp, (T + 15u) / 16u, gy, splits);
       gpu_.barrier();
       MuseMergePush mp{R("part"), R("qkvg"), R("attn_o"), c.heads, T, splits, qkvGateW, gateOff};
-      gpu_.dispatch(pipe_.at("muse_merge_fa_h"), mp, c.heads, T);
+      gpu_.dispatch(pipe_.at(fp16 ? "muse_merge_fa_h" : "muse_merge_fa"), mp, c.heads, T);
       gpu_.barrier();
     } else {
       MuseFaPush fp{R("qh"), kc, vc, R("qkvg"), R("attn_o"), 0,
                     c.heads, c.kvHeads, pos0, kvCap, T, isSwa ? c.swaWindow : 0u, qkvGateW, gateOff, 0u, 0u};
-      gpu_.dispatch(pipe_.at(useQ8 ? "muse_fa_h_q8" : "muse_fa_h"), fp, (T + 15u) / 16u, c.kvHeads * 2u, 1u);
+      gpu_.dispatch(pipe_.at(faPref + (fp16 ? "_h" : "") + kvSuf), fp, (T + 15u) / 16u, gy, 1u);
       gpu_.barrier();
     }
   }
@@ -456,7 +520,7 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
   // On final layer, output_norm writes FP32 xn for lm_head (or xn32 in batch mode when T <= 16)
   const bool nextIsLast = (i + 1u == c.layers);
   const bool nextFp16 = fp16 && !nextIsLast;
-  const uint64_t xnDst = (fp16 && nextIsLast && T <= MuseMaxVerify) ? R("xn32") : R("xn");
+  const uint64_t xnDst = (batchMode && nextIsLast && T <= MuseMaxVerify) ? R("xn32") : R("xn");
   PostNormResPush pn1{R("x"), R("tmp"), addr(p + "ffn_post_norm"), wNext, xnDst, tapDst,
                       H, tapStrideFloats, c.postNormEps, c.eps};
   const char *pnPipe = fp16 ? (nextFp16 ? "post_norm_res_anh" : "post_norm_res_ah") : "post_norm_res";
@@ -479,6 +543,7 @@ void Model::muse_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits) {
 }
 
 std::vector<float> Model::muse_step(uint32_t token, int stopAfter) {
+  muse_flush_dflash2_commit();
   const auto &c = ck_.config();
   const uint32_t H = c.hidden;
   if (pos_ >= opt_.capacity) throw sq::Error("KV cache full");
@@ -536,6 +601,7 @@ std::vector<float> Model::muse_step(uint32_t token, int stopAfter) {
 }
 
 void Model::muse_prefill(const std::vector<uint32_t> &ids) {
+  muse_flush_dflash2_commit();
   if (ids.empty()) return;
   if (ids.size() == 1u && !lpTargets_) {
     muse_step(ids[0], -1);
@@ -547,6 +613,7 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
   ensure_kv(pos_ + uint32_t(ids.size()));
 
   const uint32_t total = uint32_t(ids.size());
+  if (lpTargets_) lpOut_.assign(total, 0.0f);
   const uint32_t lps = std::max(1u, opt_.layersPerSubmit);
   const uint32_t dflashSwa = dflash2_ ? dflash2_->config().swaWindow : 0u;
   const uint32_t dflashKeepStart = (dflash2_ && total > dflashSwa) ? (total - dflashSwa) : 0u;
@@ -630,6 +697,7 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids) {
 
 void Model::muse_verify_forward(const std::vector<uint32_t> &tokens,
                                 std::vector<std::vector<float>> &outLogits) {
+  muse_flush_dflash2_commit();
   const uint32_t Tn = uint32_t(tokens.size());
   if (Tn < 2u || Tn > MuseMaxVerify) throw sq::Error("muse_verify_forward: T must be 2..16");
   const auto &c = ck_.config();
@@ -667,13 +735,23 @@ void Model::muse_verify_forward(const std::vector<uint32_t> &tokens,
   }
 }
 
+void Model::muse_flush_dflash2_commit() {
+  if (dflash2_ && musePendingDflashT_ > 0u) {
+    dflash2_->store_context_kv(musePendingDflashT_, musePendingDflashPos_, specTaps_.address, true);
+    musePendingDflashT_ = 0u;
+  }
+}
+
 void Model::muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                                const std::vector<float> &finalLogits) {
   if (keep == 0u || keep > tokens.size()) throw sq::Error("muse_verify_commit: bad keep");
   // Zero-cost rollback: Global KV entries >= pos_ + keep are simply ignored/overwritten,
   // and SWA ring capacity is 2048 + 16 so rejected tokens never overwrite active window entries!
+  // Defer DFlash-2 context KV injection into the start of the next draft_block command buffer
+  // (flushed automatically before snapshot/step/prefill/verify_forward) to avoid a blocking fence sync.
   if (dflash2_) {
-    dflash2_->store_context_kv(keep, pos_, specTaps_.address, true);
+    musePendingDflashT_ = keep;
+    musePendingDflashPos_ = pos_;
   }
   pos_ += keep;
   lastLogits_ = finalLogits;
@@ -682,8 +760,12 @@ void Model::muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t kee
 std::vector<uint32_t> Model::muse_draft_block(uint32_t anchorTok, uint32_t K, bool adaptive,
                                               Dflash2Lattice *outLattice) {
   if (!dflash2_) throw sq::Error("dflash2 not initialized");
+  const uint32_t pT = musePendingDflashT_;
+  const uint32_t pPos = musePendingDflashPos_;
+  musePendingDflashT_ = 0u;
   return dflash2_->draft_block(
-      anchorTok, [this](uint32_t tok, float *dst) { embed_token(tok, dst); }, pos_, K, adaptive, outLattice);
+      anchorTok, [this](uint32_t tok, float *dst) { embed_token(tok, dst); }, pos_, K, adaptive, outLattice,
+      pT, pPos, pT ? specTaps_.address : 0ull);
 }
 
 void Model::dflash2_draft_lattice(uint32_t anchorTok, uint32_t K, Dflash2Lattice &out, bool adaptive) {

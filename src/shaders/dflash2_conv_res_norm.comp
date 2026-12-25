@@ -1,0 +1,59 @@
+#version 460
+// Fused DFlash-2 dynamic grouped causal conv (side=1) + residual add + next RMSNorm:
+//   val[t, d] = w0 * tmp[t, d] + (t > 0 ? w1 * tmp[t-1, d] : 0)
+//   x[t, d]  += val[t, d]
+//   xn[t, d]  = rms_norm(x[t], eps) * wNext[d]
+// Grid: (T), local_size_x = 256. Requires H % 4 == 0 and groupSize % 4 == 0 (H=6656, groupSize=16).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t x, tmp, dyn, base, wNext, xn;
+  uint H, nGroups, groupSize, side;
+  float eps;
+} p;
+
+shared float red[8];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint n4 = p.H >> 2u;
+  uint gShift = findLSB(p.groupSize >> 2u);
+  F4 X4 = F4(p.x + uint64_t(t) * p.H * 4u);
+  F4 T0 = F4(p.tmp + uint64_t(t) * p.H * 4u);
+  F4 T1 = F4(p.tmp + uint64_t(t > 0u ? (t - 1u) : 0u) * p.H * 4u);
+  uint bOff0 = (p.side * 2u) * n4;
+  uint bOff1 = bOff0 + n4;
+  uint dOff0 = ((t * 2u + p.side) * 2u) * p.nGroups;
+  uint dOff1 = dOff0 + p.nGroups;
+
+  vec4 vx[7];
+  float ss = 0.0;
+  uint k = 0u;
+  for (uint i = tid; i < n4; i += 256u, ++k) {
+    uint g = i >> gShift;
+    vec4 w0 = F4(p.base).v[bOff0 + i] + F32(p.dyn).v[dOff0 + g];
+    vec4 val = w0 * T0.v[i];
+    if (t > 0u) {
+      vec4 w1 = F4(p.base).v[bOff1 + i] + F32(p.dyn).v[dOff1 + g];
+      val += w1 * T1.v[i];
+    }
+    vec4 v = X4.v[i] + val;
+    X4.v[i] = v;
+    vx[k] = v;
+    ss += dot(v, v);
+  }
+
+  ss = subgroupAdd(ss);
+  if (subgroupElect()) red[gl_SubgroupID] = ss;
+  barrier();
+  float tot = subgroupAdd(gl_SubgroupInvocationID < 8u ? red[gl_SubgroupInvocationID] : 0.0);
+  float inv = inversesqrt(tot / float(p.H) + p.eps);
+
+  F4 WN = F4(p.wNext);
+  F4 XN = F4(p.xn + uint64_t(t) * p.H * 4u);
+  k = 0u;
+  for (uint i = tid; i < n4; i += 256u, ++k) {
+    XN.v[i] = vx[k] * inv * WN.v[i];
+  }
+}

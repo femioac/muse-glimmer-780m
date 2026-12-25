@@ -1,0 +1,106 @@
+#version 460
+// Dynamic per-token symmetric INT8 activation quantization + exact group-256 sums for Meta QAD FQ4.
+// Matches qat_quantization_spec.json:
+//   scale = fp16(max(amax / 127.0, 2^-24))
+//   q     = rtne(x / scale).clamp(-127, 127)
+// A8 record layout (stride >= 512 + K, compatible with A8_CODES = 512):
+//   byte 0..3:   float scale
+//   byte 4..7:   uint  0 (no outliers)
+//   byte 16..:   int16_t groupSum[K / 256] (sum of 256 int8 codes per group, exact in [-32512, 32512])
+//   byte 512..:  int8_t codes[K]
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint PASSES = 1;
+layout(constant_id = 2) const uint SWIGLU = 0;
+layout(constant_id = 3) const uint IN_FP16 = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t x, out_;
+  uint K, xStride, outStride;
+} p;
+
+shared float redMax[16];
+
+void main() {
+  const uint WAVES = gl_WorkGroupSize.x >> 5u;
+  uint id = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint K = p.K;
+
+  vec4 v[PASSES][4];
+  float amax = 0.0;
+  [[unroll]] for (uint ps = 0u; ps < PASSES; ++ps) {
+    uint blk = ps * WAVES + sg;
+    if (SWIGLU != 0u) {
+      uint k4 = K >> 2u;
+      if (IN_FP16 != 0u) {
+        V2U X2 = V2U(p.x + uint64_t(id) * p.xStride * 2u);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+          uint qidx = blk * 128u + c * 32u + lane;
+          uvec2 gp = X2.v[qidx], up = X2.v[qidx + k4];
+          vec4 g = vec4(unpackHalf2x16(gp.x), unpackHalf2x16(gp.y));
+          vec4 u = vec4(unpackHalf2x16(up.x), unpackHalf2x16(up.y));
+          v[ps][c] = (g / (vec4(1.0) + exp(-g))) * u;
+        }
+      } else {
+        F4 X4 = F4(p.x + uint64_t(id) * p.xStride * 4u);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+          uint qidx = blk * 128u + c * 32u + lane;
+          vec4 g = X4.v[qidx], u = X4.v[qidx + k4];
+          v[ps][c] = (g / (vec4(1.0) + exp(-g))) * u;
+        }
+      }
+    } else if (IN_FP16 != 0u) {
+      V2U X2 = V2U(p.x + uint64_t(id) * p.xStride * 2u);
+      [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        uvec2 xp = X2.v[blk * 128u + c * 32u + lane];
+        v[ps][c] = vec4(unpackHalf2x16(xp.x), unpackHalf2x16(xp.y));
+      }
+    } else {
+      F4 X4 = F4(p.x + uint64_t(id) * p.xStride * 4u);
+      [[unroll]] for (uint c = 0u; c < 4u; ++c)
+        v[ps][c] = X4.v[blk * 128u + c * 32u + lane];
+    }
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+      vec4 av = abs(v[ps][c]);
+      amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+  }
+
+  amax = subgroupMax(amax);
+  if (subgroupElect()) redMax[sg] = amax;
+  barrier();
+  amax = subgroupMax(lane < WAVES ? redMax[lane] : 0.0);
+
+  // Meta QAT spec: fp16(max(amax / 127.0, 2^-24))
+  float lscl = float(float16_t(max(amax / 127.0, 5.960464477539063e-8)));
+  float invScl = 1.0 / lscl;
+
+  uint64_t base = p.out_ + uint64_t(id) * p.outStride;
+  U32 codes4 = U32(base + A8_CODES);
+  I16 gsum = I16(base + 16u);
+
+  [[unroll]] for (uint ps = 0u; ps < PASSES; ++ps) {
+    uint blk = ps * WAVES + sg;
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+      uint c0 = h * 2u;
+      ivec4 q0 = ivec4(clamp(roundEven(v[ps][c0] * invScl), vec4(-127.0), vec4(127.0)));
+      ivec4 q1 = ivec4(clamp(roundEven(v[ps][c0 + 1u] * invScl), vec4(-127.0), vec4(127.0)));
+      codes4.v[blk * 128u + c0 * 32u + lane] =
+          (uint(q0.x) & 0xFFu) | ((uint(q0.y) & 0xFFu) << 8) |
+          ((uint(q0.z) & 0xFFu) << 16) | ((uint(q0.w) & 0xFFu) << 24);
+      codes4.v[blk * 128u + (c0 + 1u) * 32u + lane] =
+          (uint(q1.x) & 0xFFu) | ((uint(q1.y) & 0xFFu) << 8) |
+          ((uint(q1.z) & 0xFFu) << 16) | ((uint(q1.w) & 0xFFu) << 24);
+      int gs = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+      gs = subgroupAdd(gs);
+      if (lane == 0u) gsum.v[blk * 2u + h] = int16_t(gs);
+    }
+  }
+
+  if (tid == 0u) {
+    F32(base).v[0] = lscl;
+    U32(base).v[1] = 0u;
+  }
+}

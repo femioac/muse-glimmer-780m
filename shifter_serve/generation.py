@@ -43,7 +43,7 @@ from .prompt import (
     normalize_messages,
     smart_resize_image,
 )
-from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
+from .tool_grammar import ATEM_XML_RE, TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 MUSE_EOS = (200008, 200001)     # <|eot|>, <|end_of_text|>
@@ -111,10 +111,15 @@ class Model:
                     tmpl_src = f.read()
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
+            muse_name = (
+                "muse-glimmer-1.5-30b-fq4"
+                if "FQ4" in os.path.basename(args.model).upper()
+                else "muse-glimmer-1.5-30b-shi4"
+            )
             default_name = (
-                "muse-glimmer-1.5-30b-shi4" if self.is_muse else
+                muse_name if self.is_muse else
                 ("inkling-2-mini" if self.is_inkling else
-                 ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4"))
+                 ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-sq4"))
             )
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -138,9 +143,17 @@ class Model:
         self.preserve_thinking = not args.no_preserve_thinking
         draft = args.draft
         if not draft and self.is_muse:
-            cand = os.path.join(os.path.dirname(os.path.abspath(args.model)), "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf")
-            if os.path.isfile(cand):
-                draft = cand
+            base_dir = os.path.dirname(os.path.abspath(args.model))
+            cands = (
+                ["Muse-Glimmer-1.5-30B-DFlash2-FQ4.gguf", "Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf"]
+                if "FQ4" in os.path.basename(args.model).upper()
+                else ["Muse-Glimmer-1.5-30B-DFlash2-SHI4.gguf", "Muse-Glimmer-1.5-30B-DFlash2-FQ4.gguf"]
+            )
+            for fn in cands:
+                cand = os.path.join(base_dir, fn)
+                if os.path.isfile(cand):
+                    draft = cand
+                    break
         spec_k = ((15 if self.is_muse else 7) if draft else 3) if args.spec_k is None else args.spec_k
         mtp_vocab = (0 if draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
         mmproj = (args.mmproj or "").strip()
@@ -195,34 +208,50 @@ class Model:
     def _init_tool_grammar(self, template_src, enabled):
         """Token ids of the tool-call grammar for this model, or None (then calls are parsed as written).
 
-        Needs a template that writes Qwen XML calls, a single-token `<tool_call>`, a byte-level BPE
-        tokenizer and an engine with caps.tool_grammar; sends the engine the token table."""
-        if not enabled or not TOOL_XML_RE.search(template_src) or not self.engine.caps.get("tool_grammar"):
+        Supports Qwen XML (`<tool_call>\\n<function=...`) and Muse ATEM (`<atem:function_calls>`)
+        templates on byte-level BPE tokenizers with an engine advertising caps.tool_grammar."""
+        if not enabled or not self.engine.caps.get("tool_grammar"):
+            return None
+        is_qwen = bool(TOOL_XML_RE.search(template_src))
+        is_atem = (not is_qwen) and bool(ATEM_XML_RE.search(template_src))
+        if not is_qwen and not is_atem:
             return None
 
         def one(text):
             ids = self.tok.encode(text, add_special_tokens=False).ids
             return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
-        base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
+        if is_atem:
+            base = {"format": "atem", "start_token": one("<|start|>"), "message_token": one("<|message|>")}
+            if base["start_token"] is None or base["message_token"] is None:
+                return None
+        else:
+            base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
+            if base["trigger"] is None:
+                return None
         table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
-        if base["trigger"] is None or table is None:
+        if table is None:
             return None
         token_bytes, added = table
         # No control token may appear inside a call: the added tokens, whatever their `special` flag
         # (GGUF vocabularies may mark them user-defined), and the stop and grammar tokens themselves.
-        special = set(added) | {t for t in base.values() if t is not None}
+        special = set(added) | {t for t in base.values() if isinstance(t, int)}
         special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
         self.engine.set_token_table(token_bytes, sorted(special))
         return base
 
     def tool_grammar(self, body, prompt_ids):
-        """The worker grammar for a request: its tools and whether the prompt leaves a thinking block open."""
+        """The worker grammar for a request: its tools and whether the prompt leaves a block open."""
         base = self.tool_grammar_base
         if base is None or not body.get("tools") or body.get("tool_choice") == "none" or not self.engine.grammar_ok():
             return None
-        tools = tool_grammar_tools(body.get("tools"))
+        fmt = base.get("format", "qwen_xml")
+        tools = tool_grammar_tools(body.get("tools"), fmt=fmt)
         if tools is None:
             return None
+        if fmt == "atem":
+            marks = (base["start_token"], base["message_token"])
+            last = next((t for t in reversed(prompt_ids) if t in marks), None)
+            return dict(base, in_header=last is not None and last == base["start_token"], tools=tools)
         # The prompt leaves a thinking block open when its last think tag is an opening one.
         marks = (base["think_open"], base["think_close"])
         last = next((t for t in reversed(prompt_ids) if t in marks), None)

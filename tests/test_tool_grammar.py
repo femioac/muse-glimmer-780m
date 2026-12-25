@@ -60,6 +60,31 @@ class TestToolGrammarTools(unittest.TestCase):
         self.assertIsNone(tool_grammar.tool_grammar_tools([]))
         self.assertIsNone(tool_grammar.tool_grammar_tools([{"type": "retrieval"}]))
 
+    def test_atem_namespace_and_bad_attr_chars(self):
+        ns = [{"type": "namespace", "name": "fs", "tools": [self.fn("read", {"properties": {"p": {}}, "required": ["p"]})]}]
+        self.assertEqual(tool_grammar.tool_grammar_tools(ns, fmt="atem"),
+                         [{"name": "fs.read", "params": ["p"], "required": ["p"]}])
+        self.assertIsNone(tool_grammar.tool_grammar_tools([self.fn('a"b')], fmt="atem"))
+        self.assertIsNone(tool_grammar.tool_grammar_tools([self.fn("f", {"properties": {"a&b": {}}})], fmt="atem"))
+
+
+class TestAtemRequestGrammar(unittest.TestCase):
+    BASE = {"format": "atem", "start_token": 200022, "message_token": 200023}
+
+    def model(self):
+        m = generation.Model.__new__(generation.Model)
+        m.tool_grammar_base = dict(self.BASE)
+        m.engine = SimpleNamespace(grammar_ok=lambda: True)
+        return m
+
+    def test_atem_in_header_detection(self):
+        body = {"tools": [{"type": "function", "function": {"name": "ls"}}]}
+        g1 = self.model().tool_grammar(body, [200022, 10, 200023, 11, 200022, 12])
+        self.assertEqual(g1["format"], "atem")
+        self.assertTrue(g1["in_header"])
+        g2 = self.model().tool_grammar(body, [200022, 10, 200023, 11])
+        self.assertFalse(g2["in_header"])
+
 
 class TestTokenByteTable(unittest.TestCase):
     def test_byte_level_pieces_become_bytes(self):

@@ -107,12 +107,13 @@
 # 1. 编译引擎与着色器
 make -j$(nproc) build/engine build/spv/.stamp
 
-# 2. 启动 OpenAI 兼容服务（默认启用 ENGINE_KV_Q8=1 + DFlash-2 K=15）
-./scripts/serve-muse.sh --port 8080 --capacity 32768
+# 2. 启动 OpenAI 兼容服务（默认启用 ENGINE_KV_Q4=1 + DFlash-2 K=15）
+./scripts/serve-muse-int4.sh --port 8080 --capacity 32768   # 推荐：Meta QAD 原生 INT4 (FQ4-G256 + Global KV Q4, 15.1 GiB)
+./scripts/serve-muse.sh --port 8080 --capacity 32768        # 备选：BF16 PTQ SHI4-G8 (16.9 GiB)
 
 # 3. 精度自检
-./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-SHI4.gguf --spv build/spv --check-verify
-ENGINE_KV_Q8=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-SHI4.gguf --spv build/spv --check-decode
+ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-FQ4.gguf --spv build/spv --check-decode
+ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-FQ4.gguf --spv build/spv --check-verify
 ```
 
 ---
@@ -139,11 +140,55 @@ ENGINE_KV_Q8=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-S
    - **CPU 202K 词表采样加速**（`src/sampler.cpp`）：在无 grammar 掩码路径下以无拷贝 `k`-元素小顶堆替代每 token 一次的 `202,048` 长度分配与 `partial_sort`（与原实现逐 bit 等价）。
    - **实测总收益**：单轮端到端延迟 **`310.0 → 269.4 ms/rnd`（`-40.6 ms/rnd`，`+15.1%`）**；`--check-verify T=2..16` 100% `argmax=OK` 且 `maxKL <= 1.82e-03`。
 
-### 5.3 关于 BF16 权重（PTQ `SHI4-G8`）vs Meta QAD INT4 仓库的说明
+### 5.3 已完成的 P2：原生接入 Meta QAD `W4A8-g256`（`FQ4-G256`，免 H512 旋转与异常值分支）
 
-- **BF16 原版（59.6 GB）精度最高**，但 780M 32 GB 统一内存无法直接常驻；当前从 BF16 离线转换的 `SHI4-G8` 属于 **PTQ（训练后量化）**，依赖 H512 旋转与异常值保护弥补 4-bit 舍入误差，仍是无 QAD 条件下极强的 4-bit 方案，实测 31K→50.5K 工程场景已稳定跑出 `15–33 tok/s`。
-- **Meta 官方 `Muse-Glimmer-1.5-30B-INT4`（+ `-INT4-assistant`，约 18 GB）** 并非对 BF16 简单量化，而是经 **QAD（量化感知蒸馏）** 针对 `asymmetric INT4 group-256 + dynamic per-token INT8` 重新训练恢复精度的独立权重，且与 QAT DFlash-2 drafter 配对（免 H512 旋转与异常值修正，复杂推理精度与 `spec/rnd` 理论上更贴近 BF16）。
-- **结论**：若不额外下载 ~18 GB INT4 仓库，现有 BF16 → `SHI4-G8` 已完全可用；若后续希望进一步贴近 BF16 推理质量并彻底省去 H512 旋转/异常值路径，可下载官方 INT4 仓库后再接入原生 `W4A8-g256`（**任何修改/替换模型权重前须先备份现有 `models/muse-glimmer/`**）。
+已基于 Meta 官方 `Muse-Glimmer-1.5-30B-INT4` 与 `Muse-Glimmer-1.5-30B-INT4-assistant` 完成原生无损接入（原有 `SHI4-G8` 权重完整保留在 `models/muse-glimmer/` 中未覆盖）：
+
+- **无损直搬打包器**（`tools/pack_muse_fq4.py`）：
+  - 直接从官方 safetensors 流式打包 `fractional_q4`（`group_size=256`，原始 `uint4` 码流 + 交错 `fp16 (scale, offset)` 对），融合 `attn_qkv_gate` / `ffn_gate_up`，折叠 4 个每层 LayerNorm `+1.0` 偏移；`token_embd` 与共享 `lm_head` 亦保持原生 `fq4-g256-v1`（CPU `embed_token` 直接从 mmap 按行解码，零额外宿主内存）。
+  - **转换耗时与产物体积**：免离线 GPU H512 旋转拟合，全量转换仅 **`16.1 s`**（Target `14.6 s` → **`13.38 GiB`** / 629 张量；DFlash-2 `1.5 s` → **`1.53 GiB`** / 97 张量）。
+- **纯 Vulkan RDNA3 `FQ4-G256` 着色器与运行时**（`src/shaders/quant_fq4.comp`、`src/shaders/gemv_fq4.comp`、`src/shaders/gemm_fq4_m16.comp`、`src/shaders/gemm_fq4_m16_k256.comp`、`src/shaders/gemm_fq4_m64.comp`、`src/checkpoint.*`、`src/model.*`、`src/muse.cpp`、`src/dflash2.*`、`shifter_serve/generation.py`、`scripts/serve-muse-int4.sh`）：
+  - `quant_fq4.comp`：严格对齐 `qat_quantization_spec.json`（`scale = fp16(max(amax/127, 2^-24))`，对称 `rtne` INT8，单 barrier），并在现有 512B A8 头部内精确写入 `int16_t groupSum[K/256]`（范围严格在 `[-32512, 32512]`），彻底消除 H512 旋转与异常值分支。
+  - `gemv_fq4` / `gemm_fq4_m16` / `gemm_fq4_m16_k256` / `gemm_fq4_m64`：每 256 列将 INT32 WMMA 累加器在 wave 私有 LDS 内折叠为 `(dot + groupSum * offset) * scale` 累加到 FP32，经单元测试与 CPU 精确参考误差 `relL2 = 2.9e-7`；同步修复 `muse_prefill` 在 `--ppl` 模式下未初始化 `lpOut_` 及满 chunk 末层 `xn` FP32 缓冲容量问题。
+- **同机实测 A/B 对比（Radeon 780M，`K=15`，`T=1.0, top_p=0.95, top_k=64`；`FQ4` 启用 Meta QAT 原配 `ENGINE_KV_Q4=1` + P3 优化）**：
+
+| 指标 | BF16 → PTQ `SHI4-G8` (`KV Q8`) | Meta QAD `FQ4-G256` (`KV Q4`) | 变化 |
+| --- | ---: | ---: | ---: |
+| 离线转换耗时 | ~20+ min | **16.1 s** | ~75× 更快 |
+| 产物总大小（Target + DFlash-2） | 17.35 GiB | **14.91 GiB** | **-2.44 GiB** |
+| GPU 常驻显存（Target + DFlash-2） | 16.95 GiB | **15.11 GiB** | **-1.84 GiB** |
+| Global KV 每行 / 每 token 显存 | `136 B` / `7072 B`（100K ≈ 675 MiB） | **`80 B` / `4160 B`（100K ≈ 397 MiB）** | **-41.2%** |
+| PPL（12×512 = 3072 scored tok） | 4.7826 | **4.7867**（Q8 为 4.7862） | +0.08%（持平） |
+| `--check-decode`（174 tok 真实 prompt） | — | **`KL=1.644e-06`，argmax 100%** | — |
+| 5001-token Prefill | 188.7 tok/s | **174.0 tok/s** | -7.8% |
+| 单 token 解码（5K ctx，含 DFlash-2 ctx） | 172.5 ms (5.80 tok/s) | **168.7 ms (5.93 tok/s)** | **-3.8 ms** |
+| `T=16` Verify GPU 耗时 | 216.81 ms | **195.90 ms** | **-20.9 ms (-9.6%)** |
+| DFlash-2 Draft 耗时（共享 `lm_head`） | 42.98 ms（`df.head` 15.88 ms） | **33.55 ms**（`df.head` **8.70 ms**, `df.sel` **0.80 ms**） | **-9.4 ms (-21.9%)** |
+| `--check-mtp`（174 tok 代码 prompt） | `step1=96.2%`，`avg=10.77` | **`step1=96.2%`，`avg=10.38`** | 接受率持平，draft 快 22% |
+| 端到端 LRU 代码（256 tok，`T=1.0`） | 15.61 tok/s（`268.9 ms/rnd`, `4.20/rnd`） | **20.17 tok/s（`239.4 ms/rnd`, `4.83/rnd`）** | **+29.2%（单轮 -29.5 ms）** |
+| 端到端 5K 续写（256 tok，`T=1.0`） | 10.47 tok/s（`284.4 ms/rnd`, `2.98/rnd`） | **24.55 tok/s（`248.3 ms/rnd`, `6.10/rnd`）** | **+134.5%（单轮 -36.1 ms）** |
+| 端到端推理+代码（`medium`, 384 tok） | 16.76 tok/s（`272.7 ms/rnd`） | **17.77 tok/s（`237.5 ms/rnd`, `4.22/rnd`）** | **+6.0%（单轮 -35.2 ms）** |
+
+### 5.4 已完成的 P3（Meta QAT 原生 Global `KV Q4 (g=32)`、DFlash-2 单遍选择器与 FQ4 微调）
+
+- **原生 Global `KV Q4 (g=32)`**（`src/shaders/muse_attn_prep.comp`、`src/shaders/muse_attn_dec.comp`、`src/shaders/muse_attn_fa.comp`、`src/shaders/muse_attn_fa_h16.comp`、`src/muse.cpp`、`scripts/serve-muse-int4.sh`）：
+  - 严格按 Meta `qat_quantization_spec.json` 实现 13 层 Global NoPE 非对称 `fractional_q4`（`group_size=32`，`80 B/row`，64B 码流 + 16B `fp16 (scale, offset)`），`ENGINE_KV_Q4=1` 默认开启；16K Prefill 注意力耗时反而低于 Q8（`6060` vs `6154 ms`），PPL `4.7867`（相对 Q8 仅 `+0.0005`），100K Global KV 显存降至 `397 MiB`（`shifter_serve` 1 GiB 预算下自动扩展至 ~258K tok）。
+  - 新增 16-wave 合并 KV 读取内核 `muse_attn_fa_h16.comp`，在 Global 层超 L2 阈值（`pos >= 8192, T <= 64`）时仅读一次 Global KV（16 个 Q 头共享同一 WG）。
+- **DFlash-2 与 FQ4 内核微调**（`src/shaders/dflash2_selector.comp`、`src/shaders/gemm_fq4_m16.comp`、`src/shaders/gemm_fq4_m64.comp`、`src/dflash2.cpp`）：
+  - `dflash2_selector.comp` 改为单遍寄存器 Top-16 扫描（16× 降低 202K logits 读取），`df.sel` 从 `1.86 ms` 降至 **`0.80 ms`**；`df.head` 跳过无用 `t=0` 行减少 808 KB 写回。
+  - `gemm_fq4_m16` 引入 `scaleOff` 提前预取与 `Ctmp` 17-stride 去 LDS bank 冲突，`gemm_fq4_m64` 引入 `scaleOff` 提前预取（5K Prefill `170.3 → 174.0 tok/s`）。实测验证 `TM=128` 变体因寄存器溢出变慢、`W4A16` FP16 WMMA DFlash-2 较 `W4A8` 慢且接受长度略低，均已按实测择优舍弃。
+
+### 5.5 已完成的 P4（ATEM 工具调用语法约束、DFlash-2 融合/延迟提交与测试完善）
+
+- **Muse `<atem:function_calls>` 语法约束解码（含 DFlash-2 投机解码无损校验）**（`src/tool_grammar.hpp`、`src/tool_grammar.cpp`、`src/serve.cpp`、`shifter_serve/tool_grammar.py`、`shifter_serve/generation.py`）：
+  - 新增 `GrammarFormat::Atem` 自动机：在 `to=self` / `to=user` / `to=commentary` 段保持零开销自由解码；一旦 `<|start|>...to=<tool><|message|>` 进入工具调用消息，按 Muse 模板精确约束 `<atem:function_calls>\n<atem:invoke name="...">\n(<atem:parameter name="...">...</atem:parameter>\n)*</atem:invoke>\n</atem:function_calls>`，支持 `to=<tool_name>` 锁定目标工具、`to=tool` 开放全部已声明工具（含 `namespace` 工具 `ns.fn`）、必填/防重参数校验及值内特殊 token 屏蔽，无缝接入 DFlash-2 概率/贪婪投机路径。
+  - 780M 实测带 ATEM 语法约束 + DFlash-2 `K=15` 工具调用端到端 **`45.2 tok/s`**（`spec 10.89/rnd`，`89/129` 接受，JSON 参数与类型 100% 合规）。
+- **DFlash-2 `conv+res+norm` 融合与 `commit` 延迟合并**（`src/shaders/dflash2_conv_res_norm.comp`、`src/dflash2.*`、`src/model.*`、`src/muse.cpp`）：
+  - 将每子层输出侧 `dflash2_conv (side=1)` + 残差加 + 下一层/最终 `RMSNorm` 融合为单内核 `dflash2_conv_res_norm.comp`（单次 `draft_block` 省去 20 次 dispatch 与 20 次 barrier）；`store_context_kv` 在 `FQ4` 路径下 5 层共享单次 `quant_fq4_6656`（省去 4 次量化与 barrier）。
+  - `muse_verify_commit` 将 DFlash-2 上下文 KV 注入延迟合并到下一轮 `draft_block` 同一 Vulkan command buffer 头部执行（在 `snapshot`/`step`/`prefill`/`verify_forward` 前自动 flush，`reset`/`restore` 时丢弃），省去每轮一次同步 fence 等待并即时向客户端流式返回已验证 token。
+  - **780M 实测收益**：DFlash-2 草稿块耗时 **`33.55 → 32.16 ms`**（`-1.4 ms`），LRU 代码生成单轮端到端延迟 **`239.4 → 230.1 ms/rnd`**（**`-9.3 ms/rnd`**，`-3.9%`）。
+- **专项单元测试补充**（`tests/tool_grammar_test.cpp`、`tests/test_tool_grammar.py`、`tests/test_muse_parser.py`）：
+  - 补全 C++ ATEM 语法自动机与掩码等价性回归（`make test-grammar` 全通过）、Python ATEM/namespace 测试以及 `MuseParser` 跨 chunk 切分/多段路由/类型保留/`finalize` 边界测试（`unittest` **176/176 OK**）。
 
 ---
 
@@ -151,16 +196,7 @@ ENGINE_KV_Q8=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-S
 
 按收益与工程投入排序：
 
-1. **工具调用语法约束（`<atem:function_calls>` Grammar-Constrained Decoding）**
-   - 将 Muse 的 `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` 协议接入 `src/tool_grammar.cpp` 与 `shifter_serve/tool_grammar.py`，并在 DFlash-2 投机验证路径上支持 token mask 校验，防止长上下文复杂工具调用出现标签或参数格式漂移。
-2. **原生接入 Meta QAD `W4A8-g256`（前提：下载 `Muse-Glimmer-1.5-30B-INT4` + `-INT4-assistant` 并先备份现有权重）**
-   - 新增 `W4A8-g256` 加载器与 RDNA3 INT8 WMMA 解包内核，免去离线 H512 旋转拟合与异常值分支，并与现有 `SHI4-G8` 对比 PPL、长程代码通过率、思考轮次 `spec/rnd` 与单轮耗时。
-3. **100K+ 超长上下文 Global 注意力进一步提速与 Global KV Q4**
-   - 合并 `muse_attn_fa.comp` 在 `T=16` 下 `hHalf=0/1` 对同一 Global KV head 的双倍重复读取，进一步压低 50K–100K+ 单轮增量耗时（当前约 `+0.47 ms/1K ctx`）。
-   - 对 13 层 Global NoPE 注意力评估非对称 `KV Q4`（`group_size=32`，对齐 Meta 官方混合 KV 方案），将 100K Global KV 从 `~690 MiB` 再减半，服务 200K 上下文或 `--session-slots` 多会话常驻。
-4. **DFlash-2 轻量微调（`39 ms → ~33 ms`）**
-   - 评估 `dflash2` `df.head`（`16.8 ms`）跳过无用的 `t=0`（anchor）行或与目标 `commit`（`4.6 ms`）做异步命令缓冲重叠；融合 `dflash2_conv` 与后续归一化/投影减少 barrier。
-5. **ViT-G/14 视觉编码器（`perception_encoder`）接入**
-   - 将本地 BF16 权重中的 50 层视觉塔转换为 Vulkan 兼容格式，打通 `src/vision.cpp` 与 `shifter_serve` OpenAI `image_url` 多模态输入与图像前缀缓存。
-6. **专项测试与自动化精度/速度回归**
-   - 新增 `tests/test_muse_parser.py` 覆盖 `MuseParser` 跨 chunk 切分、多段 `to=self`/`to=user` 切换与 `<atem:function_calls>` 边界场景；固化 WikiText-2 PPL 与代码/思考集 `spec/rnd` 回归脚本。
+1. **ViT-G/14 视觉编码器（`perception_encoder`）接入**
+   - 将官方 INT4 仓库 shard 4 中的 50 层视觉塔（`int4_affine g=32` / `int8_symmetric g=32`）转换为 Vulkan 兼容格式，打通 `src/vision.cpp` 与 `shifter_serve` OpenAI `image_url` 多模态输入与图像前缀缓存。
+2. **超长上下文（32K–100K）KV Q4 vs Q8 专项回归与基准固化**
+   - 固化长上下文 PPL / NIAH 检索与代码/思考集 `spec/rnd` 自动化回归脚本。

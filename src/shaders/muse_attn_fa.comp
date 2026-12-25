@@ -11,16 +11,28 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint GATE_OUT_FP16 = 0;
 layout(constant_id = 1) const uint SPLIT = 0;
-layout(constant_id = 2) const uint KVQ8 = 0;
+layout(constant_id = 2) const uint KVMODE = 0; // 0=FP16 (256B), 1=Q8 (136B), 2=Q4-g32 (80B)
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
 
 const uint KVQ8_128_ROW = 136u;
-const uint KVROW = (KVQ8 != 0u) ? KVQ8_128_ROW : 256u;
+const uint KVQ4_128_ROW = 80u;
+const uint KVROW = (KVMODE == 2u) ? KVQ4_128_ROW : ((KVMODE == 1u) ? KVQ8_128_ROW : 256u);
 
 uvec4 kvq8_128_ld8(uint64_t row, uint i8) {
   uvec2 w = V2U(row + uint64_t(i8) * 8u).v[0];
   float d = float(F16(row + 128u + uint64_t(i8 >> 2u) * 2u).v[0]);
   vec4 a = unpackSnorm4x8(w.x) * d, b = unpackSnorm4x8(w.y) * d;
+  return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+uvec4 kvq4_128_ld8(uint64_t row, uint i8) {
+  uint cw = U32(row + uint64_t(i8) * 4u).v[0];
+  vec2 so = unpackHalf2x16(U32(row + 64u + uint64_t(i8 >> 2u) * 4u).v[0]);
+  vec4 q0 = vec4(float(cw & 15u), float((cw >> 4u) & 15u),
+                 float((cw >> 8u) & 15u), float((cw >> 12u) & 15u));
+  vec4 q1 = vec4(float((cw >> 16u) & 15u), float((cw >> 20u) & 15u),
+                 float((cw >> 24u) & 15u), float(cw >> 28u));
+  vec4 a = (q0 + so.y) * so.x, b = (q1 + so.y) * so.x;
   return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
 }
 
@@ -37,7 +49,8 @@ shared uvec4 Ps[8u][2u * PB]; // 12,288 B -> 20,992 B total
 
 uvec4 load_kv(uint64_t base, uint pos, uint c) {
   uint slot = (p.swa > 0u) ? (pos % p.capacity) : pos;
-  if (KVQ8 != 0u) return kvq8_128_ld8(base + uint64_t(slot) * KVQ8_128_ROW, c);
+  if (KVMODE == 2u) return kvq4_128_ld8(base + uint64_t(slot) * KVQ4_128_ROW, c);
+  if (KVMODE == 1u) return kvq8_128_ld8(base + uint64_t(slot) * KVQ8_128_ROW, c);
   return V4(base + uint64_t(slot) * 256u).v[c];
 }
 

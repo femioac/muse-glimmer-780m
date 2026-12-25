@@ -47,8 +47,8 @@ class Dflash2Engine {
 public:
   Dflash2Engine(const std::filesystem::path &ggufPath, const std::filesystem::path &spvDir,
                 vk::Gpu &gpu, uint64_t targetLmCoreAddr, uint64_t targetLmScaleAddr,
-                float targetLogitScale, float targetLogitSoftcap, uint32_t maxPrefillChunk,
-                bool verbose);
+                bool targetLmIsFq4, float targetLogitScale, float targetLogitSoftcap,
+                uint32_t maxPrefillChunk, bool verbose);
   ~Dflash2Engine();
   Dflash2Engine(const Dflash2Engine &) = delete;
   Dflash2Engine &operator=(const Dflash2Engine &) = delete;
@@ -68,7 +68,9 @@ public:
   std::vector<uint32_t> draft_block(uint32_t anchorTok,
                                     const std::function<void(uint32_t, float *)> &embedRawFn,
                                     uint32_t pos0, uint32_t K, bool adaptive = true,
-                                    Dflash2Lattice *outLattice = nullptr);
+                                    Dflash2Lattice *outLattice = nullptr,
+                                    uint32_t pendingCtxT = 0, uint32_t pendingCtxPos0 = 0,
+                                    uint64_t pendingCtxTapAddr = 0);
 
   uint64_t kv_snapshot_bytes() const { return kvCache_.size; }
   void record_snapshot_kv(const vk::Buffer &dst) const;
@@ -98,6 +100,9 @@ private:
   void linear_shi4(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
                    uint32_t rowBase = 0, uint32_t rows = 0, bool swiglu = false,
                    const char *stage = nullptr);
+  void linear_fq4(uint64_t wAddr, uint64_t soAddr, uint32_t K, uint32_t N, uint64_t inAddr,
+                  uint32_t T, uint64_t outAddr, uint32_t rowBase = 0, bool swiglu = false,
+                  const char *stage = nullptr, bool prequant = false);
   void linear_i8(uint64_t wAddr, uint64_t soAddr, uint32_t K, uint32_t N, uint64_t inAddr,
                  uint32_t T, uint64_t outAddr, const char *stage = nullptr);
 
@@ -108,6 +113,7 @@ private:
   std::map<std::string, double> lastTiming_;
   uint64_t targetLmCoreAddr_ = 0;
   uint64_t targetLmScaleAddr_ = 0;
+  bool targetLmIsFq4_ = false;
   float targetLogitScale_ = 1.0f;
   float targetLogitSoftcap_ = 0.0f;
 

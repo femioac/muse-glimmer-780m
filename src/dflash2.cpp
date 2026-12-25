@@ -19,12 +19,16 @@ using json = nlohmann::json;
 
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct QuantWidePush { uint64_t x, signs, scaleIn, out; uint32_t K, xStride, outStride; };
+struct QuantFq4Push { uint64_t x, out; uint32_t K, xStride, outStride; };
+struct GemvFq4Push { uint64_t w, scaleOff, a8, out; uint32_t K, rows, rowBase, a8Stride, outStride; };
 struct GemmShi4M16Push { uint64_t w, corr, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
+struct GemmFq4Push { uint64_t w, scaleOff, a8, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
 struct GemmI8M16Push { uint64_t w, a8, scaleOut, y; uint32_t K, rows, rowBase, T, ldy, yCol; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct ConvPush { uint64_t x, dyn, base, out; uint32_t H, T, nGroups, groupSize, side; };
+struct ConvResNormPush { uint64_t x, tmp, dyn, base, wNext, xn; uint32_t H, nGroups, groupSize, side; float eps; };
 struct PrepKvPush { uint64_t x, qNorm, kNorm, qOut, kOut, vOut; uint32_t nh, nkv, pos0, strideOut, xStride, T; float eps, theta; };
 struct DflashAttnPush { uint64_t q, kCache, vCache, kBlk, vBlk, part, out; uint32_t nh, nkv, pos0, ctxLen, swa, T, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t nh, T, chunks, gateStride, gateOff; };
@@ -86,10 +90,11 @@ uint32_t a8_stride_for(uint32_t K) {
 
 Dflash2Engine::Dflash2Engine(const std::filesystem::path &ggufPath, const std::filesystem::path &spvDir,
                              vk::Gpu &gpu, uint64_t targetLmCoreAddr, uint64_t targetLmScaleAddr,
-                             float targetLogitScale, float targetLogitSoftcap, uint32_t maxPrefillChunk,
-                             bool verbose)
+                             bool targetLmIsFq4, float targetLogitScale, float targetLogitSoftcap,
+                             uint32_t maxPrefillChunk, bool verbose)
     : gpu_(gpu), targetLmCoreAddr_(targetLmCoreAddr), targetLmScaleAddr_(targetLmScaleAddr),
-      targetLogitScale_(targetLogitScale), targetLogitSoftcap_(targetLogitSoftcap) {
+      targetLmIsFq4_(targetLmIsFq4), targetLogitScale_(targetLogitScale),
+      targetLogitSoftcap_(targetLogitSoftcap) {
   int fd = ::open(ggufPath.c_str(), O_RDONLY);
   if (fd < 0) throw sq::Error("cannot open DFlash2 draft: " + ggufPath.string());
   struct stat st {};
@@ -214,18 +219,30 @@ Dflash2Engine::Dflash2Engine(const std::filesystem::path &ggufPath, const std::f
   pipe_["quant_6656"] = mk("quant", sizeof(QuantPush), {6656u / 16u, 0u, 0u, 512u, 4u});
   pipe_["quant_swiglu_19968"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 0u});
   pipe_["quant_33280"] = mk("muse_quant_wide", sizeof(QuantWidePush), {5u, 0u, 0u});
+  pipe_["quant_fq4_4096"] = mk("quant_fq4", sizeof(QuantFq4Push), {256u, 1u, 0u, 0u});
+  pipe_["quant_fq4_6656"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 1u, 0u, 0u});
+  pipe_["quant_fq4_swiglu_19968"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 3u, 1u, 0u});
+  pipe_["quant_fq4_33280"] = mk("quant_fq4", sizeof(QuantFq4Push), {416u, 5u, 0u, 0u});
 
+  pipe_["gemv_fq4"] = mk("gemv_fq4", sizeof(GemvFq4Push));
   pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16_k256", sizeof(GemmShi4M16Push), {0u, Rec4k});
   pipe_["shi4_m16_6656"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec6k});
   pipe_["shi4_m16_19968"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec20k});
   pipe_["shi4_m16_33280"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec33k});
   pipe_["shi4_m128_6656"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec6k});
   pipe_["shi4_m128_33280"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u, Rec33k});
+  pipe_["fq4_m16_4096"] = mk("gemm_fq4_m16_k256", sizeof(GemmFq4Push), {0u, Rec4k});
+  pipe_["fq4_m16_6656"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {0u, Rec6k});
+  pipe_["fq4_m16_19968"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {0u, Rec20k});
+  pipe_["fq4_m16_33280"] = mk("gemm_fq4_m16", sizeof(GemmFq4Push), {0u, Rec33k});
+  pipe_["fq4_m64_6656"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {0u, Rec6k});
+  pipe_["fq4_m64_33280"] = mk("gemm_fq4_m64", sizeof(GemmFq4Push), {0u, Rec33k});
   pipe_["i8_m16_6656"] = mk("gemm_i8_m16", sizeof(GemmI8M16Push), {0u, Rec6k});
 
   pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
   pipe_["combine"] = mk("combine", sizeof(CombinePush));
   pipe_["dflash2_conv"] = mk("dflash2_conv", sizeof(ConvPush));
+  pipe_["dflash2_conv_res_norm"] = mk("dflash2_conv_res_norm", sizeof(ConvResNormPush));
   pipe_["prep_kv_blk"] = mk("dspark_prep_kv", sizeof(PrepKvPush), {0u, 0u});
   pipe_["prep_kv_ctx"] = mk("dspark_prep_kv", sizeof(PrepKvPush), {1u, 1u});
   pipe_["dflash2_attn"] = mk("dflash2_attn", sizeof(DflashAttnPush));
@@ -310,11 +327,49 @@ void Dflash2Engine::stamp(const char *what) {
   stamps_.push_back(what);
 }
 
+void Dflash2Engine::linear_fq4(uint64_t wAddr, uint64_t soAddr, uint32_t K, uint32_t N, uint64_t inAddr,
+                               uint32_t T, uint64_t outAddr, uint32_t rowBase, bool swiglu,
+                               const char *stage, bool prequant) {
+  const uint32_t stride = a8_stride_for(K);
+  const uint64_t a8 = work_.address + woff_["a8"];
+  if (!prequant) {
+    QuantFq4Push qp{inAddr, a8, K, swiglu ? (2u * K) : K, stride};
+    const char *qname = (K == 4096u) ? "quant_fq4_4096"
+                      : (K == 6656u) ? "quant_fq4_6656"
+                      : (K == 19968u) ? "quant_fq4_swiglu_19968"
+                      : "quant_fq4_33280";
+    gpu_.dispatch(pipe_.at(qname), qp, T);
+    gpu_.barrier();
+  }
+  if (T == 1u) {
+    GemvFq4Push gp{wAddr, soAddr, a8, outAddr, K, N, rowBase, stride, N};
+    gpu_.dispatch(pipe_.at("gemv_fq4"), gp, (N + 3u) / 4u);
+  } else if (T <= 16u) {
+    GemmFq4Push gp{wAddr, soAddr, a8, outAddr, K, N, rowBase, T, N, 0u};
+    const char *pname = (K == 4096u) ? "fq4_m16_4096"
+                      : (K == 6656u) ? "fq4_m16_6656"
+                      : (K == 19968u) ? "fq4_m16_19968"
+                      : "fq4_m16_33280";
+    const uint32_t tn = (K == 4096u) ? 32u : 64u;
+    gpu_.dispatch(pipe_.at(pname), gp, (N + tn - 1u) / tn, 1u);
+  } else {
+    GemmFq4Push gp{wAddr, soAddr, a8, outAddr, K, N, rowBase, T, N, 0u};
+    gpu_.dispatch(pipe_.at(K == 33280u ? "fq4_m64_33280" : "fq4_m64_6656"), gp,
+                  (N + 127u) / 128u, (T + 63u) / 64u);
+  }
+  gpu_.barrier();
+  if (stage) stamp(stage);
+}
+
 void Dflash2Engine::linear_shi4(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
                                 uint32_t rowBase, uint32_t rows, bool swiglu, const char *stage) {
   const auto &w = winfo_.at(wname);
   const uint32_t K = w.K;
   const uint32_t N = rows ? rows : w.N;
+  if (w.codec == "fq4-g256-v1") {
+    linear_fq4(addr(w.core), addr(w.scaleOut), K, N, inAddr, T, outAddr, rowBase, swiglu, stage);
+    return;
+  }
   const uint32_t stride = a8_stride_for(K);
   const uint64_t a8 = work_.address + woff_["a8"];
   if (K == 19968u) {
@@ -373,10 +428,22 @@ void Dflash2Engine::store_context_kv(uint32_t T, uint32_t pos0, uint64_t tapAddr
     gpu_.dispatch(pipe_["rmsnorm_f32"], np, tn);
     gpu_.barrier();
     // 3. Per-layer KV projection (rows [qDim .. qDim + 2*kvDim) of qkv_proj) + K-norm + RoPE -> SWA ring KV
+    const bool shareFq4Quant = (cfg_.layers > 0u && winfo_.at("layers.0.qkv_proj").codec == "fq4-g256-v1");
+    if (shareFq4Quant) {
+      QuantFq4Push qp{work_.address + woff_["inp_g"], work_.address + woff_["a8"], H, H, a8_stride_for(H)};
+      gpu_.dispatch(pipe_.at("quant_fq4_6656"), qp, tn);
+      gpu_.barrier();
+    }
     for (uint32_t l = 0u; l < cfg_.layers; ++l) {
       std::string lp = "layers." + std::to_string(l) + ".";
-      linear_shi4(lp + "qkv_proj", work_.address + woff_["inp_g"], tn, work_.address + woff_["qkv"],
-                  qDim, 2u * kvDim);
+      if (shareFq4Quant) {
+        const auto &w = winfo_.at(lp + "qkv_proj");
+        linear_fq4(addr(w.core), addr(w.scaleOut), w.K, 2u * kvDim, work_.address + woff_["inp_g"], tn,
+                   work_.address + woff_["qkv"], qDim, false, nullptr, true);
+      } else {
+        linear_shi4(lp + "qkv_proj", work_.address + woff_["inp_g"], tn, work_.address + woff_["qkv"],
+                    qDim, 2u * kvDim);
+      }
       uint64_t kc = kvCache_.address + uint64_t(l) * kvLayerBytes;
       uint64_t vc = kc + kvHalfBytes;
       PrepKvPush pp{work_.address + woff_["qkv"], 0, addr(lp + "k_norm"), 0, kc, vc,
@@ -400,7 +467,9 @@ void Dflash2Engine::record_restore_kv(const vk::Buffer &src) {
 std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
                                                  const std::function<void(uint32_t, float *)> &embedRawFn,
                                                  uint32_t pos0, uint32_t K, bool /*adaptive*/,
-                                                 Dflash2Lattice *outLattice) {
+                                                 Dflash2Lattice *outLattice,
+                                                 uint32_t pendingCtxT, uint32_t pendingCtxPos0,
+                                                 uint64_t pendingCtxTapAddr) {
   K = std::min(K, cfg_.blockSize - 1u);
   const uint32_t T = 1u + K;
   const uint32_t H = cfg_.hidden;
@@ -430,6 +499,10 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
   stamps_.clear();
   gpu_.begin();
   stamp("start");
+  if (pendingCtxT > 0u) {
+    store_context_kv(pendingCtxT, pendingCtxPos0, pendingCtxTapAddr, false);
+    stamp("df.ctx");
+  }
   gpu_.copy(hostIo_, 0, work_, woff_["x"], uint64_t(T) * H * 4ull);
   gpu_.barrier();
 
@@ -438,12 +511,13 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
   const uint32_t totalKeys = ctxLen + T;
   const uint32_t chunks = (totalKeys + AttnChunk - 1u) / AttnChunk;
 
+  // Pre-attn norm for layer 0 (subsequent norms are fused into dflash2_conv_res_norm).
+  NormPush np0{W("x"), addr("layers.0.input_layernorm"), W("xn"), 0, H, 0, cfg_.eps};
+  gpu_.dispatch(pipe_["rmsnorm_f32"], np0, T);
+  gpu_.barrier();
+
   for (uint32_t l = 0u; l < cfg_.layers; ++l) {
     std::string lp = "layers." + std::to_string(l) + ".";
-    // Pre-attn norm
-    NormPush np0{W("x"), addr(lp + "input_layernorm"), W("xn"), 0, H, 0, cfg_.eps};
-    gpu_.dispatch(pipe_["rmsnorm_f32"], np0, T);
-    gpu_.barrier();
 
     // Dynamic attn conv (side 0 = input)
     const auto &acp = winfo_.at(lp + "attn_conv_proj");
@@ -473,42 +547,42 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
     }
     stamp("df.attn");
 
-    // o_proj + dynamic attn conv (side 1 = output) + residual add
+    // Fused o_proj -> dynamic attn conv (side 1) + residual add + post_attention_layernorm
     linear_shi4(lp + "o_proj", W("attn_o"), T, W("tmp"), 0, 0, false, "df.o");
-    ConvPush cp1{W("tmp"), W("dyn"), addr(lp + "attn_conv_base"), W("xc"), H, T, nGroups, cfg_.convGroupSize, 1u};
-    gpu_.dispatch(pipe_["dflash2_conv"], cp1, (H + 255u) / 256u, T);
-    gpu_.barrier();
-    CombinePush cb0{W("x"), W("xc"), 0, T * H, 0u};
-    gpu_.dispatch(pipe_["combine"], cb0, (T * H + 255u) / 256u);
+    ConvResNormPush crn0{W("x"), W("tmp"), W("dyn"), addr(lp + "attn_conv_base"),
+                         addr(lp + "post_attention_layernorm"), W("xn"),
+                         H, nGroups, cfg_.convGroupSize, 1u, cfg_.eps};
+    gpu_.dispatch(pipe_["dflash2_conv_res_norm"], crn0, T);
     gpu_.barrier();
 
-    // Pre-FFN norm + dynamic ffn conv (side 0)
-    NormPush np1{W("x"), addr(lp + "post_attention_layernorm"), W("xn"), 0, H, 0, cfg_.eps};
-    gpu_.dispatch(pipe_["rmsnorm_f32"], np1, T);
-    gpu_.barrier();
+    // Dynamic ffn conv (side 0)
     const auto &fcp = winfo_.at(lp + "ffn_conv_proj");
     linear_i8(addr(fcp.core), addr(fcp.scaleOut), fcp.K, fcp.N, W("xn"), T, W("dyn"), "df.fconv_p");
     ConvPush cp2{W("xn"), W("dyn"), addr(lp + "ffn_conv_base"), W("xc"), H, T, nGroups, cfg_.convGroupSize, 0u};
     gpu_.dispatch(pipe_["dflash2_conv"], cp2, (H + 255u) / 256u, T);
     gpu_.barrier();
 
-    // SwiGLU MLP + dynamic ffn conv (side 1) + residual add
+    // SwiGLU MLP + fused dynamic ffn conv (side 1) + residual add + next layer/final norm
     linear_shi4(lp + "gate_up_proj", W("xc"), T, W("gu"), 0, 0, false, "df.mlp_gu");
     linear_shi4(lp + "down_proj", W("gu"), T, W("tmp"), 0, 0, true, "df.mlp_dn");
-    ConvPush cp3{W("tmp"), W("dyn"), addr(lp + "ffn_conv_base"), W("xc"), H, T, nGroups, cfg_.convGroupSize, 1u};
-    gpu_.dispatch(pipe_["dflash2_conv"], cp3, (H + 255u) / 256u, T);
-    gpu_.barrier();
-    CombinePush cb1{W("x"), W("xc"), 0, T * H, 0u};
-    gpu_.dispatch(pipe_["combine"], cb1, (T * H + 255u) / 256u);
+    const uint64_t nextNormW = (l + 1u < cfg_.layers)
+                                   ? addr("layers." + std::to_string(l + 1u) + ".input_layernorm")
+                                   : addr("norm");
+    ConvResNormPush crn1{W("x"), W("tmp"), W("dyn"), addr(lp + "ffn_conv_base"),
+                         nextNormW, W("xn"),
+                         H, nGroups, cfg_.convGroupSize, 1u, cfg_.eps};
+    gpu_.dispatch(pipe_["dflash2_conv_res_norm"], crn1, T);
     gpu_.barrier();
   }
 
-  // Final norm -> shared target lm_head
-  NormPush npF{W("x"), addr("norm"), W("xn"), 0, H, 0, cfg_.eps};
-  gpu_.dispatch(pipe_["rmsnorm_f32"], npF, T);
-  gpu_.barrier();
-
-  linear_i8(targetLmCoreAddr_, targetLmScaleAddr_, H, cfg_.vocab, W("xn"), T, W("logits"), "df.head");
+  // Skip anchor row t=0: dflash2_selector only reads logits[1..K] (saves 808 KB DRAM writes).
+  if (targetLmIsFq4_)
+    linear_fq4(targetLmCoreAddr_, targetLmScaleAddr_, H, cfg_.vocab,
+               W("xn") + uint64_t(H) * 4ull, K, W("logits") + uint64_t(cfg_.vocab) * 4ull,
+               0u, false, "df.head");
+  else
+    linear_i8(targetLmCoreAddr_, targetLmScaleAddr_, H, cfg_.vocab,
+              W("xn") + uint64_t(H) * 4ull, K, W("logits") + uint64_t(cfg_.vocab) * 4ull, "df.head");
   if (cfg_.logitScale != 1.0f || cfg_.logitSoftcap > 0.0f) {
     uint32_t total = T * cfg_.vocab;
     SoftcapPush sp{W("logits"), total, cfg_.logitScale, cfg_.logitSoftcap > 0.f ? (1.f / cfg_.logitSoftcap) : 0.f, cfg_.logitSoftcap};

@@ -56,40 +56,38 @@ void main() {
     uint end = min(p.vocab, beg + chunk);
     F32 L = F32(p.logits + uint64_t(pos + 1u) * p.vocab * 4u);
 
-    // Each thread tracks its own top-1? No: maintain thread-local top-16? Too many regs; instead:
-    // Find max per thread -> extract top-16 iteratively by masking already-picked indices in a tiny array!
-    uint picked[16];
+    // Single DRAM pass into thread-local registers (<= 16 elems/thread for vocab<=262144, numWg=64).
+    float lv[16];
+    uint li[16];
+    uint cnt = 0u;
+    for (uint i = beg + tid; i < end && cnt < 16u; i += 256u) {
+      lv[cnt] = L.v[i];
+      li[cnt] = i;
+      ++cnt;
+    }
+
     for (uint k = 0u; k < K; ++k) {
       float mv = -1e30;
       uint mi = 0u;
-      for (uint i = beg + tid; i < end; i += 256u) {
-        bool used = false;
-        for (uint j = 0u; j < k; ++j) if (picked[j] == i) used = true;
-        if (!used) {
-          float v = L.v[i];
-          if (v > mv) { mv = v; mi = i; }
+      uint mslot = 16u;
+      for (uint j = 0u; j < cnt; ++j) {
+        if (lv[j] > mv || (lv[j] == mv && li[j] < mi)) {
+          mv = lv[j];
+          mi = li[j];
+          mslot = j;
         }
       }
       shVal[tid] = mv;
       shIdx[tid] = mi;
       barrier();
-      // Reduce 256 threads
-      for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-          float ov = shVal[tid + s];
-          uint oi = shIdx[tid + s];
-          if (ov > shVal[tid] || (ov == shVal[tid] && oi < shIdx[tid])) {
-            shVal[tid] = ov;
-            shIdx[tid] = oi;
-          }
-        }
-        barrier();
-      }
-      picked[k] = shIdx[0];
+      float bestV;
+      uint bestI;
+      argmax_reduce(tid, 256u, bestV, bestI);
+      if (mslot < cnt && li[mslot] == bestI) lv[mslot] = -1e30;
       if (tid == 0u) {
         uint dst = (pos * p.numWg + wg) * K + k;
-        F32(p.partVal).v[dst] = shVal[0];
-        U32(p.partIdx).v[dst] = shIdx[0];
+        F32(p.partVal).v[dst] = bestV;
+        U32(p.partIdx).v[dst] = bestI;
       }
       barrier();
     }

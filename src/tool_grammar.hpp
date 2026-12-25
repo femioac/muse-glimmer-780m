@@ -43,25 +43,32 @@ struct ToolSpec {
   std::vector<bool> required;          // per params[i]
 };
 
+enum class GrammarFormat : uint8_t { QwenXml, Atem };
+
 struct GrammarSpec {
-  uint32_t trigger = 0;                       // `<tool_call>`
-  std::optional<uint32_t> thinkOpen;          // `<think>`: a block the model opens itself (needs thinkClose)
-  std::optional<uint32_t> thinkClose;         // `</think>`: the trigger only counts after it
-  bool inThink = false;                       // the prompt leaves a thinking block open
+  GrammarFormat format = GrammarFormat::QwenXml;
+  uint32_t trigger = 0;                       // QwenXml: `<tool_call>`
+  std::optional<uint32_t> thinkOpen;          // QwenXml: `<think>` (needs thinkClose)
+  std::optional<uint32_t> thinkClose;         // QwenXml: `</think>`
+  bool inThink = false;                       // QwenXml: prompt leaves a thinking block open
+  uint32_t startTok = 0;                      // Atem: `<|start|>`
+  uint32_t msgTok = 0;                        // Atem: `<|message|>`
+  bool inHeader = false;                      // Atem: prompt ends inside `<|start|>...` header
   std::vector<ToolSpec> tools;
 };
 
 class ToolGrammar {
 public:
-  enum class Mode : uint8_t { Free, Think, Lit, Name, Alt, PName, Value };
+  enum class Mode : uint8_t { Free, Think, Header, Lit, Name, Alt, PName, Value };
 
   struct State {
     Mode mode = Mode::Free;
     uint8_t next = 0;        // Lit: what follows the literal (a Next value)
     uint16_t lit = 0;        // Lit: index into the literal table
-    uint16_t pos = 0;        // Lit: bytes matched; Value: bytes of `</parameter>` matched
+    uint16_t pos = 0;        // Lit: bytes matched; Value: bytes of paramClose matched
     int16_t tool = -1;       // the call's tool once its name is closed
-    std::string buf;         // Name / PName / Alt: bytes so far
+    int16_t pinnedTool = -1; // Atem: exact tool matched from header `to=NAME`, or -1 for any
+    std::string buf;         // Header / Name / PName / Alt: bytes so far
     uint64_t used = 0;       // bit i: params[i] of `tool` already given
   };
 
@@ -91,19 +98,25 @@ public:
   // The same for a token taken without the grammar's leave (a forced token): advances when it fits,
   // else drops back to the free state so decoding can go on.
   void force(State &s, uint32_t tok) const;
-  static bool active(const State &s) { return s.mode != Mode::Free && s.mode != Mode::Think; }
+  static bool active(const State &s) {
+    return s.mode != Mode::Free && s.mode != Mode::Think && s.mode != Mode::Header;
+  }
 
 private:
   enum Next : uint8_t { ToName, ToAlt, ToValue, ToFree };
   bool step(State &s, unsigned char c) const;
   std::bitset<256> firstBytes(const State &s) const;
   bool requiredDone(const State &s) const;
-  bool paramLeft(const State &s) const;   // another `<parameter=` can still name a parameter
+  bool paramLeft(const State &s) const;   // another parameter tag can still name a parameter
   void enterLit(State &s, uint16_t lit, Next next) const;
 
   const TokenBytes &vocab_;
   GrammarSpec spec_;
-  std::vector<std::string> lits_;   // literal table
+  std::vector<std::string> lits_;
+  std::string altParam_;
+  std::string altEnd_;
+  std::string paramClose_;
+  char nameTerm_ = '>';
 };
 
 } // namespace eng

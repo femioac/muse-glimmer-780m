@@ -357,6 +357,108 @@ int main() {
     }
     CHECK(threw);
   }
+
+  // ---- Muse ATEM (`<atem:function_calls>`) grammar tests ----
+  {
+    Vocab av;
+    for (const char *p : {"assistant", " to=", "self", "user", "commentary", "tool", "read", "_file",
+                          "run", "_tests", "ns", ".fn", "free", "_tool", "\n", "<atem:function_calls>",
+                          "<atem:invoke", " name=\"", "\">\n", "<atem:parameter", "\">", "path", "count",
+                          "src/x.py", "3", "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
+                          "\"", ">", "<", "</", "hello", " world", "<atem:", "parameter>", "\n</atem:function_calls>",
+                          "extra", "x"})
+      av.add(p);
+    const uint32_t START = av.add("<|start|>", true);
+    const uint32_t MSG = av.add("<|message|>", true);
+    const uint32_t EOM = av.add("<|eom|>", true);
+    const uint32_t EOT = av.add("<|eot|>", true);
+    av.done();
+    auto A = [&](const std::string &b) { return av[b]; };
+
+    GrammarSpec as;
+    as.format = GrammarFormat::Atem;
+    as.startTok = START;
+    as.msgTok = MSG;
+    as.inHeader = true;
+    as.tools = {ToolSpec{"read_file", false, {"path", "count"}, {true, false}},
+                ToolSpec{"run_tests", false, {}, {}},
+                ToolSpec{"ns.fn", false, {"x"}, {true}},
+                ToolSpec{"free_tool", true, {}, {}}};
+    ToolGrammar ag(av.table, as);
+
+    // 1. Prompt ends in `<|start|>assistant`; `to=self` and `to=user` and `to=commentary` stay unconstrained.
+    {
+      auto s = ag.start();
+      CHECK(!ToolGrammar::active(s));
+      CHECK(feed(ag, s, {A(" to="), A("self"), MSG, A("hello"), A("<atem:function_calls>"), EOM}) == 6);
+      CHECK(!ToolGrammar::active(s));
+      CHECK(feed(ag, s, {START, A("assistant"), A(" to="), A("commentary"), MSG, A(" world"), EOM}) == 7);
+      CHECK(!ToolGrammar::active(s));
+      CHECK(feed(ag, s, {START, A("assistant"), A(" to="), A("user"), MSG, A("hello"), EOT}) == 7);
+      CHECK(!ToolGrammar::active(s));
+    }
+
+    // 2. `to=read_file` pins the tool to `read_file`; enforces ATEM XML, required `path`, no duplicate param,
+    //    no special tokens in value, and returns to Free after `</atem:function_calls>`.
+    {
+      auto s = ag.start();
+      CHECK(feed(ag, s, {A(" to="), A("read"), A("_file"), MSG}) == 4);
+      CHECK(ToolGrammar::active(s));
+      auto t = s;
+      CHECK(!ag.advance(t, A("hello")));
+      CHECK(feed(ag, s, {A("<atem:function_calls>"), A("\n"), A("<atem:invoke"), A(" name=\"")}) == 4);
+      t = s;
+      CHECK(!ag.advance(t, A("run")));   // pinned to read_file!
+      CHECK(feed(ag, s, {A("read"), A("_file"), A("\">\n")}) == 3);
+      t = s;
+      CHECK(!ag.advance(t, A("</atem:invoke>")));   // required `path` missing
+      CHECK(feed(ag, s, {A("<atem:parameter"), A(" name=\""), A("count"), A("\">"), A("3"),
+                         A("</atem:parameter>"), A("\n")}) == 7);
+      t = s;
+      CHECK(feed(ag, t, {A("<atem:parameter"), A(" name=\""), A("count")}) == 2); // duplicate rejected
+      CHECK(feed(ag, s, {A("<atem:parameter"), A(" name=\""), A("path"), A("\">")}) == 4);
+      // Free text in value allows `<`, `</`, `<atem:`, refuses special tokens like EOM/EOT.
+      t = s;
+      CHECK(!ag.advance(t, EOM));
+      CHECK(!ag.advance(t, EOT));
+      CHECK(feed(ag, s, {A("<"), A("</"), A("<atem:"), A("src/x.py"), A("</atem:parameter>"), A("\n")}) == 6);
+      t = s;
+      CHECK(!ag.advance(t, A("<atem:parameter")));  // all params used
+      CHECK(feed(ag, s, {A("</atem:invoke>"), A("\n</atem:function_calls>")}) == 2);
+      CHECK(!ToolGrammar::active(s));
+      // Sequential parallel tool call via `to=tool` (unpinned: allows any declared tool including ns.fn)
+      CHECK(feed(ag, s, {EOM, START, A("assistant"), A(" to="), A("tool"), MSG,
+                         A("<atem:function_calls>"), A("\n"), A("<atem:invoke"), A(" name=\""),
+                         A("ns"), A(".fn"), A("\">\n"),
+                         A("<atem:parameter"), A(" name=\""), A("x"), A("\">"), A("hello"),
+                         A("</atem:parameter>"), A("\n"), A("</atem:invoke>"), A("\n"),
+                         A("</atem:function_calls>"), EOT}) == 24);
+      CHECK(!ToolGrammar::active(s));
+    }
+
+    // 3. Mask first-byte filter agrees exactly with advance() across every state of an ATEM call.
+    {
+      std::vector<uint32_t> seq = {A(" to="), A("read"), A("_file"), MSG,
+                                   A("<atem:function_calls>"), A("\n"), A("<atem:invoke"), A(" name=\""),
+                                   A("read"), A("_file"), A("\">\n"),
+                                   A("<atem:parameter"), A(" name=\""), A("path"), A("\">"),
+                                   A("src/x.py"), A("</atem:parameter>"), A("\n"),
+                                   A("</atem:invoke>"), A("\n"), A("</atem:function_calls>")};
+      auto s = ag.start();
+      for (uint32_t step : seq) {
+        auto mask = ag.mask(s);
+        bool any = false;
+        for (uint32_t tok = 0; tok < av.bytes.size(); ++tok) {
+          auto t = s;
+          CHECK(mask(tok) == ag.advance(t, tok));
+          any = any || mask(tok);
+        }
+        CHECK(any);
+        CHECK(ag.advance(s, step));
+      }
+      CHECK(!ToolGrammar::active(s));
+    }
+  }
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

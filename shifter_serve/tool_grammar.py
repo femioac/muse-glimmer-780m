@@ -3,8 +3,9 @@
 
 import re
 
-# The Qwen XML tool-call form a template must write for the tool-call grammar (src/tool_grammar.hpp).
+# Tool-call forms supported by src/tool_grammar.hpp.
 TOOL_XML_RE = re.compile(r"<tool_call>(?:\\n|\n)<function=")
+ATEM_XML_RE = re.compile(r"<atem:function_calls>(?:\\n|\n)<atem:invoke\s+name=")
 TOOL_GRAMMAR_MAX_PARAMS = 64  # ToolSpec::kMaxParams
 
 
@@ -44,31 +45,58 @@ def token_byte_table(tokenizer_json, vocab):
     return table, added_ids
 
 
-def tool_grammar_tools(tools):
+def tool_grammar_tools(tools, fmt="qwen_xml"):
     """The grammar's tool list for a request's `tools`, or None when calls cannot be constrained
-    (no function tools, too many parameters, or a name the Qwen XML form cannot carry).
+    (no function tools, too many parameters, or a name the XML form cannot carry).
 
     A tool's parameters are its schema's `properties` (any name with `additionalProperties: true`);
     without `properties`, any name (none with `additionalProperties: false`)."""
-    out = []
-    for t in tools or []:
-        if not isinstance(t, dict) or t.get("type", "function") != "function":
-            continue
-        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+    bad_tool = '"\n\r<>&' if fmt == "atem" else ">\n"
+    bad_param = '"\n\r<>&' if fmt == "atem" else ">\n<"
+
+    def add_fn(fn, prefix=""):
         name = fn.get("name")
-        if not isinstance(name, str) or not name or any(c in name for c in ">\n"):
+        if not isinstance(name, str) or not name:
+            return None
+        full_name = f"{prefix}{name}"
+        if any(c in full_name for c in bad_tool):
             return None
         schema = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
         extra = schema.get("additionalProperties")
         if props and extra is not True:
             params = [k for k in props if isinstance(k, str)]
-            if len(params) > TOOL_GRAMMAR_MAX_PARAMS or any(not k or any(c in k for c in ">\n<") for k in params):
+            if len(params) > TOOL_GRAMMAR_MAX_PARAMS or any(not k or any(c in k for c in bad_param) for k in params):
                 return None
         elif extra is False:
             params = []
         else:
             params = None   # any parameter name
         required = [r for r in schema.get("required") or [] if isinstance(r, str) and params and r in params]
-        out.append({"name": name, "params": params, "required": required})
+        return {"name": full_name, "params": params, "required": required}
+
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        ttype = t.get("type", "function")
+        if ttype == "namespace":
+            ns = t.get("name")
+            prefix = f"{ns}." if isinstance(ns, str) and ns else ""
+            for m in t.get("tools") or []:
+                if not isinstance(m, dict) or m.get("type", "function") != "function":
+                    continue
+                fn = m.get("function") if isinstance(m.get("function"), dict) else m
+                spec = add_fn(fn, prefix)
+                if spec is None:
+                    return None
+                out.append(spec)
+            continue
+        if ttype != "function":
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        spec = add_fn(fn)
+        if spec is None:
+            return None
+        out.append(spec)
     return out or None

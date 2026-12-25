@@ -1,0 +1,61 @@
+#version 460
+// Meta QAD FQ4-G256 single-token GEMV against A8 (with groupSum) activation record.
+// 128 threads (4 waves), 1 wave (32 lanes) per output row.
+// Each wave iteration processes one exact 256-weight group: 32 lanes x 8 uint4 weights = 128B coalesced.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, scaleOff, a8, out_;
+  uint K, rows, rowBase, a8Stride, outStride;
+} p;
+
+uint nib_spread(uint two) {
+  uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+uint nib_spread_hi(uint w) {
+  uint x = ((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u);
+  return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint r = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  if (r >= p.rows) return;
+  uint slot = gl_WorkGroupID.y;
+  uint64_t row = uint64_t(p.rowBase) + r;
+  uint nGroups = p.K >> 8u;
+  uint64_t wRow = p.w + row * (p.K >> 1u);
+  uint64_t soRow = p.scaleOff + row * nGroups * 4u;
+  uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
+  uint64_t a8Codes = a8 + A8_CODES;
+  I16 a8Gs = I16(a8 + 16u);
+  U32 soBuf = U32(soRow);
+
+  float acc = 0.0;
+  for (uint g0 = 0u; g0 < nGroups; g0 += 32u) {
+    uint gIdx = g0 + lane;
+    uint mySo = (gIdx < nGroups) ? soBuf.v[gIdx] : 0u;
+    int myGs = (gIdx < nGroups) ? int(a8Gs.v[gIdx]) : 0;
+    if (gIdx < nGroups) {
+      vec2 sov = unpackHalf2x16(mySo);
+      acc = fma(float(myGs) * sov.y, sov.x, acc);
+    }
+    uint gEnd = min(32u, nGroups - g0);
+    for (uint dg = 0u; dg < gEnd; ++dg) {
+      uint g = g0 + dg;
+      uint cw = U32(wRow + uint64_t(g) * 128u).v[lane];
+      uvec2 xv = V2U(a8Codes + uint64_t(g) * 256u).v[lane];
+      int dotG = dotPacked4x8EXT(int(nib_spread(cw)), int(xv.x)) +
+                 dotPacked4x8EXT(int(nib_spread_hi(cw)), int(xv.y));
+      float sc = unpackHalf2x16(subgroupShuffle(mySo, dg)).x;
+      acc = fma(float(dotG), sc, acc);
+    }
+  }
+  acc = subgroupAdd(acc);
+  if (lane == 0u) {
+    F32(p.out_ + uint64_t(slot) * p.outStride * 4u).v[r] = acc * F32(a8).v[0];
+  }
+}

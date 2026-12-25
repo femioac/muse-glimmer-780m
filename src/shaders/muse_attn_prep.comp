@@ -7,9 +7,10 @@
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint IN_FP16 = 0;
-layout(constant_id = 1) const uint KVQ8 = 0;
+layout(constant_id = 1) const uint KVMODE = 0; // 0=FP16 (256B), 1=Q8 (136B), 2=Q4-g32 (80B)
 
 const uint KVQ8_128_ROW = 136u;
+const uint KVQ4_128_ROW = 80u;
 
 void kvq8_128_store(uint64_t row, uint d, float a) {
   float16_t mh = float16_t(subgroupClusteredMax(abs(a), 32u));
@@ -17,6 +18,21 @@ void kvq8_128_store(uint64_t row, uint d, float a) {
   int c = m > 0.0 ? int(clamp(round(a / m * 127.0), -127.0, 127.0)) : 0;
   I8(row + d).v[0] = int8_t(c);
   if ((d & 31u) == 0u) F16(row + 128u + uint64_t(d >> 5u) * 2u).v[0] = mh;
+}
+
+// Meta QAT fractional_q4 (group_size=32): 64B packed uint4 + 16B (4 x f16vec2(scale, offset)) = 80B/row.
+void kvq4_128_store(uint64_t row, uint d, float a) {
+  float hi = subgroupMax(a);
+  float lo = subgroupMin(a);
+  float span = (hi > lo) ? (hi - lo) : abs(hi);
+  float16_t sch = float16_t(max(span / 15.0, 5.960464477539063e-8));
+  float sc = float(sch);
+  float16_t ofh = float16_t(lo / sc);
+  float of = float(ofh);
+  uint q = uint(clamp(roundEven(a / sc - of), 0.0, 15.0));
+  uint qOdd = subgroupShuffleXor(q, 1u);
+  if ((d & 1u) == 0u) U8(row + (d >> 1u)).v[0] = uint8_t(q | (qOdd << 4u));
+  if ((d & 31u) == 0u) U32(row + 64u + uint64_t(d >> 5u) * 4u).v[0] = packHalf2x16(vec2(sc, of));
 }
 
 layout(push_constant, scalar) uniform P {
@@ -42,7 +58,9 @@ void main() {
   if (h >= p.nh + p.nkv) {
     uint vh = h - p.nh - p.nkv;
     float a = load_x(xBase, vOff + vh * 128u + d);
-    if (KVQ8 != 0u)
+    if (KVMODE == 2u)
+      kvq4_128_store(p.vcache + (uint64_t(vh) * p.capacity + slot) * KVQ4_128_ROW, d, a);
+    else if (KVMODE == 1u)
       kvq8_128_store(p.vcache + (uint64_t(vh) * p.capacity + slot) * KVQ8_128_ROW, d, a);
     else
       F16(p.vcache + (uint64_t(vh) * p.capacity + slot) * 256u).v[d] = float16_t(a);
@@ -73,7 +91,9 @@ void main() {
     F16(p.qh + (uint64_t(t) * p.nh * 128u + h * 128u + d) * 2u).v[0] = float16_t(a);
   } else {
     uint kh = h - p.nh;
-    if (KVQ8 != 0u)
+    if (KVMODE == 2u)
+      kvq4_128_store(p.kcache + (uint64_t(kh) * p.capacity + slot) * KVQ4_128_ROW, d, a);
+    else if (KVMODE == 1u)
       kvq8_128_store(p.kcache + (uint64_t(kh) * p.capacity + slot) * KVQ8_128_ROW, d, a);
     else
       F16(p.kcache + (uint64_t(kh) * p.capacity + slot) * 256u).v[d] = float16_t(a);

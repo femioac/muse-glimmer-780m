@@ -19,7 +19,7 @@ struct Error : std::runtime_error {
 // SHI4P: shi4-g8-planar-v1, P = clamp(16q + r): codes [N][K/2] in `core`,
 // group corrections [N][K/16] in `corrections`.
 // GGML: a llama.cpp GGUF quant type kept in the file's own block layout (ggmlType = ggml_type id).
-enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, EXL3, GGML, Resource };
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, FQ4, EXL3, GGML, Resource };
 int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
 std::size_t row_bytes(Codec c, uint64_t k);
 

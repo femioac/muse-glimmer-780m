@@ -76,10 +76,21 @@ static GrammarSpec parse_grammar(const json &gj) {
     return gj[key].get<uint32_t>();
   };
   GrammarSpec spec;
-  spec.trigger = gj.at("trigger").get<uint32_t>();
-  spec.thinkOpen = token("think_open");
-  spec.thinkClose = token("think_close");
-  spec.inThink = gj.value("in_think", false);
+  const std::string fmt = gj.value("format", std::string("qwen_xml"));
+  if (fmt == "atem") {
+    spec.format = GrammarFormat::Atem;
+    spec.startTok = gj.at("start_token").get<uint32_t>();
+    spec.msgTok = gj.at("message_token").get<uint32_t>();
+    spec.inHeader = gj.value("in_header", false);
+  } else if (fmt == "qwen_xml") {
+    spec.format = GrammarFormat::QwenXml;
+    spec.trigger = gj.at("trigger").get<uint32_t>();
+    spec.thinkOpen = token("think_open");
+    spec.thinkClose = token("think_close");
+    spec.inThink = gj.value("in_think", false);
+  } else {
+    throw std::runtime_error("tool grammar: unknown format " + fmt);
+  }
   for (const auto &tj : gj.at("tools")) {
     ToolSpec t;
     t.name = tj.at("name").get<std::string>();
