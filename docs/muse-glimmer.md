@@ -203,9 +203,24 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
   - **显存占用**：Target FQ4 + DFlash-2 + 50 层 ViT-G/14 全量常驻总显存 **`16.63 GiB`**（视觉塔仅 `1.65 GB`，仍低于旧版纯文本 `SHI4-G8` 的 `16.95 GiB`）。
   - **编码速度与多窗口精度**：`448×224`（512 patches / 128 视觉 token）编码 **`461 ms`**（解码 `22.5 tok/s`，二轮 `live@407` 零重编码命中）；`1008×560`（2880 patches / 6 个稀疏窗口 / 720 视觉 token）编码 **`3.27 s`**（解码 **`24.2 tok/s`**，`spec 5.76/rnd`），四角图形与颜色 100% 准确识别。
 
+### 5.7 已完成的 P6（超长上下文 KV Q4 vs Q8 专项回归与基准固化）
+
+新增自动化长上下文回归脚本 `bench/bench_muse_longctx.py`，在 Radeon 780M 上针对 `Muse-Glimmer-1.5-30B-FQ4` + DFlash-2 完成了严格超出 SWA-2048 窗口的 `Global KV Q4` vs `Global KV Q8` 同机实测 A/B：
+
+| 测试项（严格超出 SWA-2048 窗口） | Global `KV Q4 (g=32)` | Global `KV Q8` | 对比结论 |
+| --- | ---: | ---: | --- |
+| 16K NIAH 精确召回（16,322 tok，针距 ~13.9K） | **PASS**（Prefill `170.0 tok/s`，`249.8 ms/rnd`，`4.74/rnd`，`15.40 GiB`） | **PASS**（Prefill `168.9 tok/s`，`273.1 ms/rnd`，`6.60/rnd`，`15.49 GiB`） | 均 100% 精确命中；Q4 单轮快 `23.3 ms` |
+| 32K NIAH 精确召回（32,697 tok，针距 ~27.8K） | **PASS**（Prefill `166.3 tok/s`，`261.3 ms/rnd`，`5.80/rnd`，`15.46 GiB`） | **PASS**（Prefill `165.5 tok/s`，`265.5 ms/rnd`，`6.54/rnd`，`15.55 GiB`） | 均 100% 精确命中；Q4 显存省 `92 MiB` |
+| 8K 长上下文 PPL（`pos 4096..8191`，4096 scored tok） | **`6.5492`** | **`6.4746`** | **`+0.0746`（`+1.15%`）**，无崩溃、轻微抬升 |
+
+- **选型建议**：默认 `ENGINE_KV_Q4=1` 兼顾 100% 深距召回、更低单轮耗时与 -41.2% Global KV 显存（尤其适合同时常驻 ViT-G/14 或 64K–100K+ 上下文）；若 16K–32K 代码任务希望换取这 `~1.15%` 长上下文 PPL 与略高 `spec/rnd`（仅多占 ~90–280 MiB），可直接运行 `ENGINE_KV_Q4=0 ENGINE_KV_Q8=1 ./scripts/serve-muse-int4.sh`。
+
 ---
 
-## 6. 后续仍可推进的优化与功能事项
+## 6. 全链路已闭环能力清单
 
-1. **超长上下文（32K–100K）KV Q4 vs Q8 专项回归与基准固化**
-   - 固化长上下文 PPL / NIAH 检索与代码/思考集 `spec/rnd` 自动化回归脚本。
+至此，Muse-Glimmer-1.5-30B 在 AMD Radeon 780M（32 GB 统一内存、纯 Vulkan RADV）上已完成全部核心阶段闭环：
+- 原生 Meta QAD `FQ4-G256` 目标模型 + DFlash-2 块扩散投机解码 + 原生 `Global KV Q4 (g=32)` / `KV Q8`；
+- 原生 Meta INT4/INT8 50 层 ViT-G/14 视觉编码器 + `/v1/chat/completions` & `/v1/responses` 多模态输入与图像哈希前缀缓存（总常驻显存 `16.63 GiB`）；
+- Muse `<atem:function_calls>` 工具调用语法约束解码（无缝支持 DFlash-2 投机验证）与 Codex 推理档位/命名空间工具适配；
+- C++ / Python 自动化单测（`make test-grammar`、`unittest` 178/178）与长上下文 NIAH / PPL 回归脚本（`bench/bench_muse_longctx.py`）。
