@@ -77,8 +77,8 @@ void Model::muse_init(const std::filesystem::path &spv) {
   pipe_["shi4_32"] = mk("gemv_shi4", sizeof(GemvShi4Push), {32u});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
 
-  pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec4k});
-  pipe_["shi4_m16_4096_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec4k});
+  pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16_k256", sizeof(GemmShi4M16Push), {0u, Rec4k});
+  pipe_["shi4_m16_4096_h"] = mk("gemm_shi4_m16_k256", sizeof(GemmShi4M16Push), {1u, Rec4k});
   pipe_["shi4_m16_6656"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec6k});
   pipe_["shi4_m16_6656_h"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {1u, Rec6k});
   pipe_["shi4_m16_19968"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec20k});
@@ -316,7 +316,8 @@ void Model::muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, u
     } else if (T <= 16u) {
       GemmShi4M16Push gp{addr(w.core), addr(w.corrections), a8, addr(w.outputScale), outAddr, K, N, 0u, T, N, 0u};
       std::string pk = "shi4_m16_" + std::to_string(K) + (outFp16 ? "_h" : "");
-      gpu_.dispatch(pipe_.at(pk), gp, (N + 63u) / 64u, 1u);
+      const uint32_t tn = (K == 4096u) ? 32u : 64u;
+      gpu_.dispatch(pipe_.at(pk), gp, (N + tn - 1u) / tn, 1u);
     } else {
       GemmPush gp{addr(w.core), a8, addr(w.outputScale), outAddr, 0, 0, addr(w.corrections), 0, K, N, N, 0u, T, N, 0, 0, 0};
       std::string pk = "shi4_m128_" + std::to_string(K) + (outFp16 ? "_h" : "");

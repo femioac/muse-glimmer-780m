@@ -81,9 +81,9 @@
 | --- | --- |
 | `--check-decode`（FP16 Global KV） | `KL(prefill\|\|decode) = 9.947e-04`，`argmax` 100% 一致 |
 | `--check-decode`（`ENGINE_KV_Q8=1`） | `KL(prefill\|\|decode) = 1.018e-03`，`argmax 20437 == 20437` |
-| `--check-verify`（`T=2..16` + 全部部分回滚） | 100% `argmax=OK`，`maxKL <= 2.41e-03`（T=16 `verify=242.98 ms`） |
+| `--check-verify`（`T=2..16` + 全部部分回滚） | 100% `argmax=OK`，`maxKL <= 1.82e-03`（T=16 `verify=217.40 ms`，较初版 `242.98 ms` 降 `25.6 ms`） |
 | `--check-mtp`（DFlash-2 原始 logits） | `step1=82.0%`，`c2=68%`，`c3=56%`，`avg_toks=5.12` |
-| `shifter_serve` 单元测试（`tests/test_*.py`） | **169/169 OK**（`3.54 s`） |
+| `shifter_serve` 单元测试（`tests/test_*.py`） + `test-grammar` | **170/170 OK** + `tool grammar: all checks passed` |
 
 ### 3.3 实测吞吐性能
 
@@ -95,6 +95,9 @@
 | DFlash-2 `K=15` 5K 上下文代码续写（256 tok） | **44.0 tok/s** | `avg=14.17 tok/rnd`，接受率 `89.8%`（**7.4×**） |
 | `scripts/serve-muse.sh` HTTP 非流式（`reasoning_effort=low`） | **18.7 tok/s** | `spec 5.52/rnd`，HTTP 200，`MuseParser` 正确分离 `reasoning_content` |
 | `scripts/serve-muse.sh` HTTP 多轮 SSE 流式 | **13.1 tok/s** | `snap@162` 前缀快照缓存命中（仅增量 prefill 17 tokens） |
+| 102K 超长上下文 Prefill（`102,202 tok`） | **153–199 tok/s** | 1% 时 `199 tok/s`，100% 时 `153 tok/s`（均速 `152.8 tok/s`，相对 llama.cpp 提速 ~100%） |
+| Codex 真实工程 12 轮（31.4K→50.5K，P0 后） | **15.2 tok/s（峰值 30.9）** | 12/12 `live@` 100% 命中，累计 `9,600 tok`（`spec 5.01/rnd`，代码轮 `17.4–30.9 tok/s` / `5.7–10.2/rnd`） |
+| P1 验证/采样优化后 `Engine` 端到端（`T=1.0`，LRU 代码 256 tok） | **17.3 tok/s（峰值 33.4）** | 单轮端到端 **`310.0 → 269.4 ms/rnd`（`-40.6 ms`，`+15.1%`）**，GPU 单轮 `298.3 → 259.5 ms`（`verify 215.8 ms`，`draft 39.1 ms`） |
 
 ---
 
@@ -114,34 +117,50 @@ ENGINE_KV_Q8=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-S
 
 ---
 
-## 5. 后续可继续推进的优化方向
+## 5. P0 / P1 已落地优化记录
 
-按预期收益与工程优先级划分：
+### 5.1 已完成的 P0（采样分布、缓存一致性、可观测性与 Codex 适配，已提交 `478d7cc`）
 
-### P0 — 推理吞吐与质量核心突破
+1. **DFlash-2 非贪婪概率投机采样对齐**（`src/dflash2.hpp`、`src/dflash2.cpp`、`src/serve.cpp`）：
+   - 修复 `serve.cpp` 在 `T=1.0` 下对 DFlash-2 硬编码点质量 `q=1.0` 导致接受率腰斩的问题；导出 Top-16 网格 `scores`，严格按 `llama.cpp` 原始 `scores` 尺度走无损拒绝采样 `min(1, p/q)`，代码轮次从 `~2.9/rnd` 拉升至 `4.8–10.2/rnd`。
+2. **Muse 前缀缓存与 DFlash-2 快照一致性修复**（`src/model.cpp`、`src/muse.cpp`、`shifter_serve/engine.py`）：
+   - `Model::snapshot`/`restore` 在 `saveKv=false`（`snap@N`、中断回滚）时同步保存/恢复 DFlash-2 40 MiB 环形 KV；`save_snapshot`/`load_snapshot` 补全 DFlash-2 KV 落盘及 `!isMuse_` 校验，修复磁盘前缀缓存此前必 `miss` 的问题。
+   - `shifter_serve/engine.py` 将缓存/ephemeral 保活上限从固定 `32768` tok 改为按 1 GiB KV 字节预算（Muse `ENGINE_KV_Q8=1` 每 token 仅 `7072 B`，上限自动扩至 `151,830` tok）。
+   - `muse_prefill` 跳过最后 `2048` 窗口之前无用的 DFlash-2 特征 tap 与 `store_context_kv`。
+3. **实时解码观测、时间戳扩容与 Codex `/v1/models` 适配**（`shifter_serve/engine.py`、`shifter_serve/http_api.py`、`src/vk.cpp`）：
+   - 增加每秒实时 `decode:` 进度日志（瞬时 tok/s、均值 tok/s、`spec/rnd`）；`src/vk.cpp` 时间戳池扩至 `8192` 并加越界保护。
+   - `GET /v1/models` 在保留 OpenAI `data` 字段的同时补充 Codex `models` 目录及 `default_reasoning_level` / `supported_reasoning_levels`（Muse 暴露 `low/medium/high/xhigh` 四档），支持 Codex 直连 `/v1/responses` 选择思考强度。
 
-1. **压缩 Verify 与 Draft 关键路径延迟**
-   - 当前投机每轮约 `305 ms`（`verify 243–254 ms` 占 ~83%，`draft 46 ms` 占 ~15%，`commit 5 ms` 占 ~2%）。
-   - **目标模型 Verify（`gemm_shi4_m16.comp`）**：评估软件流水双缓冲（`KS=128` 预取下一块权重到寄存器/LDS）进一步隐藏 DRAM 延迟；针对小 `T`（或自适应 `K`）增加 `TM=8` 变体减少无效 compute；探索 `lm_head` 与采样阶段按需计算以降低 200K 词表 `I8` 投影占比。
-   - **DFlash-2 Drafter（`46 ms → <30 ms`）**：融合 `dflash2_conv` 与后续投影减少内存往返与 barrier；针对 5 层小维度 `T=16` 优化 WG 分块提升 CU occupancy；评估将 `commit` 与下一轮草稿提交做时间重叠。
-   - **自适应草稿长度（Dynamic `K`）**：根据近期接受率或 `dflash2_selector` 置信度在 `K ∈ {7, 11, 15}` 间动态切换，避免开放式创意文本低接受率时浪费草稿与验证算力。
-2. **原生支持 Meta 官方 QAD `W4A8-g256` 量化格式**
-   - 在复用现有 Muse 张量布局与注意力/投机管线的前提下，新增 QAD `W4A8-g256` 权重加载器与 RDNA3 INT8 WMMA 解包内核，免去离线 Hadamard 旋转拟合，消除后训练量化精度损失并对比其与 `SHI4-G8` 的 PPL、代码通过率及投机接受率。
+### 5.2 已完成的 P1（Verify / Draft / CPU 采样热点优化）
 
-### P1 — 多模态、超长上下文与协议完善
+4. **Verify / Draft 核心着色器重写**（`src/shaders/gemm_shi4_m16.comp`、`src/shaders/gemm_i8_m16.comp`、`src/shaders/gemm_shi4_m16_k256.comp`、`src/muse.cpp`、`src/dflash2.cpp`）：
+   - **K-loop 内 LDS 直读异常值权重**：在 K-loop 中直接从已解码的 `Wp`（LDS）读取异常值权重，彻底消除原先 `weight_at()` 的随机 1 字节 DRAM 读取与串行去重（异常值重负载提速 `2.9–4.1×`），同时将 `gemm_shi4_m16` 压至 `VGPR 160→96`、`LDS 20.5→12.3 KB`、`Subgroups/SIMD 6→10`，并引入 `corr` 32B 合并加载与前置 VMEM 预取。
+   - **消除 `K=4096`（`attn.out`）2048B 2 的幂缓存组冲突**：新增 `TN=32, KS=256`（8 lanes/row 128B 合并读取）的 `gemm_shi4_m16_k256.comp`，将 `attn.out` 52 层总耗时压低约 34%。
+   - **CPU 202K 词表采样加速**（`src/sampler.cpp`）：在无 grammar 掩码路径下以无拷贝 `k`-元素小顶堆替代每 token 一次的 `202,048` 长度分配与 `partial_sort`（与原实现逐 bit 等价）。
+   - **实测总收益**：单轮端到端延迟 **`310.0 → 269.4 ms/rnd`（`-40.6 ms/rnd`，`+15.1%`）**；`--check-verify T=2..16` 100% `argmax=OK` 且 `maxKL <= 1.82e-03`。
 
-3. **ViT-G/14 视觉编码器（`perception_encoder`）接入**
-   - 将 Muse-Glimmer 原始权重中的视觉塔转换为 Vulkan 兼容格式，复用/扩展 `src/vision.cpp` 管线，并在 `shifter_serve/` 打通 OpenAI 多模态 `image_url` 输入与图像前缀缓存。
-4. **超长上下文（64K–200K）与 DFlash-2 会话快照优化**
-   - 对 13 层 Global NoPE 注意力评估 KV Q4 量化（每行再减半，进一步释放 32 GB 统一内存余量）。
-   - 将 DFlash-2 的 40 MiB `swa=2048` 上下文 KV 状态纳入 `shifter_serve` 会话快照/恢复流程，消除多轮对话切换会话后的 drafter 上下文冷启动损耗。
-5. **工具调用语法约束（Grammar-Constrained Decoding）**
-   - 将 Muse 的 `<atem:function_calls>` 协议接入 `src/tool_grammar.cpp`，并在 DFlash-2 投机验证路径上支持 token mask 校验，确保结构化函数调用 100% 符合 JSON Schema。
+### 5.3 关于 BF16 权重（PTQ `SHI4-G8`）vs Meta QAD INT4 仓库的说明
 
-### P2 — 性能剖析与自动化回归
+- **BF16 原版（59.6 GB）精度最高**，但 780M 32 GB 统一内存无法直接常驻；当前从 BF16 离线转换的 `SHI4-G8` 属于 **PTQ（训练后量化）**，依赖 H512 旋转与异常值保护弥补 4-bit 舍入误差，仍是无 QAD 条件下极强的 4-bit 方案，实测 31K→50.5K 工程场景已稳定跑出 `15–33 tok/s`。
+- **Meta 官方 `Muse-Glimmer-1.5-30B-INT4`（+ `-INT4-assistant`，约 18 GB）** 并非对 BF16 简单量化，而是经 **QAD（量化感知蒸馏）** 针对 `asymmetric INT4 group-256 + dynamic per-token INT8` 重新训练恢复精度的独立权重，且与 QAT DFlash-2 drafter 配对（免 H512 旋转与异常值修正，复杂推理精度与 `spec/rnd` 理论上更贴近 BF16）。
+- **结论**：若不额外下载 ~18 GB INT4 仓库，现有 BF16 → `SHI4-G8` 已完全可用；若后续希望进一步贴近 BF16 推理质量并彻底省去 H512 旋转/异常值路径，可下载官方 INT4 仓库后再接入原生 `W4A8-g256`（**任何修改/替换模型权重前须先备份现有 `models/muse-glimmer/`**）。
 
-6. **扩大 Vulkan 时间戳查询池（`src/vk.cpp`）**
-   - 当前 `maxTimestamps` 在 52 层全量开启 `--timing` 时会被截断；扩容后可获得逐层、逐算子精确 GPU 耗时剖析，指导上述 P0 内核微调。
-7. **专项单元测试与标准精度基准**
-   - 新增 `tests/test_muse_parser.py` 覆盖 `MuseParser` 跨 chunk 切分、多段 `to=self`/`to=user` 切换与 `<atem:function_calls>` 边界场景。
-   - 固化 WikiText-2 PPL 与代码/推理集投机接受率自动化回归脚本，便于定量评估每次内核与量化迭代。
+---
+
+## 6. 后续仍可推进的优化与功能事项
+
+按收益与工程投入排序：
+
+1. **工具调用语法约束（`<atem:function_calls>` Grammar-Constrained Decoding）**
+   - 将 Muse 的 `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` 协议接入 `src/tool_grammar.cpp` 与 `shifter_serve/tool_grammar.py`，并在 DFlash-2 投机验证路径上支持 token mask 校验，防止长上下文复杂工具调用出现标签或参数格式漂移。
+2. **原生接入 Meta QAD `W4A8-g256`（前提：下载 `Muse-Glimmer-1.5-30B-INT4` + `-INT4-assistant` 并先备份现有权重）**
+   - 新增 `W4A8-g256` 加载器与 RDNA3 INT8 WMMA 解包内核，免去离线 H512 旋转拟合与异常值分支，并与现有 `SHI4-G8` 对比 PPL、长程代码通过率、思考轮次 `spec/rnd` 与单轮耗时。
+3. **100K+ 超长上下文 Global 注意力进一步提速与 Global KV Q4**
+   - 合并 `muse_attn_fa.comp` 在 `T=16` 下 `hHalf=0/1` 对同一 Global KV head 的双倍重复读取，进一步压低 50K–100K+ 单轮增量耗时（当前约 `+0.47 ms/1K ctx`）。
+   - 对 13 层 Global NoPE 注意力评估非对称 `KV Q4`（`group_size=32`，对齐 Meta 官方混合 KV 方案），将 100K Global KV 从 `~690 MiB` 再减半，服务 200K 上下文或 `--session-slots` 多会话常驻。
+4. **DFlash-2 轻量微调（`39 ms → ~33 ms`）**
+   - 评估 `dflash2` `df.head`（`16.8 ms`）跳过无用的 `t=0`（anchor）行或与目标 `commit`（`4.6 ms`）做异步命令缓冲重叠；融合 `dflash2_conv` 与后续归一化/投影减少 barrier。
+5. **ViT-G/14 视觉编码器（`perception_encoder`）接入**
+   - 将本地 BF16 权重中的 50 层视觉塔转换为 Vulkan 兼容格式，打通 `src/vision.cpp` 与 `shifter_serve` OpenAI `image_url` 多模态输入与图像前缀缓存。
+6. **专项测试与自动化精度/速度回归**
+   - 新增 `tests/test_muse_parser.py` 覆盖 `MuseParser` 跨 chunk 切分、多段 `to=self`/`to=user` 切换与 `<atem:function_calls>` 边界场景；固化 WikiText-2 PPL 与代码/思考集 `spec/rnd` 回归脚本。

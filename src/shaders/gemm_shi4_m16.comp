@@ -1,8 +1,9 @@
 #version 460
 // Optimized Narrow-M (TM=16, TN=64, KS=128) RDNA3 INT8 WMMA SHI4-G8 GEMM:
 // - 128 threads (4 waves), 4x1 subgroup grid: 16 weight rows x 16 tokens per wave.
-// - KS=128 = 64B SHI4 codes per row = 100% coalesced 64B cache-line reads (4 lanes/row, 2 rows/thread).
-// - Zero extra barriers/dispatches: in-WG deduplicated union (FP32 exact values) + 4-way unrolled weight_at MLP.
+// - KS=128 = 64B coalesced SHI4 codes/row + 32B coalesced corr loaded once per 512 cols.
+// - Early VMEM prefetch overlapped with decode_block + barrier + 8x WMMA.
+// - In-loop LDS outliers: reads decoded INT8 weights straight from Wp in LDS (0 random DRAM loads!).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -19,14 +20,13 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const uint TN = 64u, TM = 16u, KS = 128u, KP2 = KS / 8u + 1u;
-const uint MAX_U = 128u;
-shared uvec2 Wp[TN * KP2];    // 8,704 B
-shared uvec2 Ap[TM * KP2];    // 2,176 B
-shared float tokScale[TM];    // 64 B
-shared uint tokNo[TM];        // 64 B
-shared uint uCount;
-shared uint uCol[MAX_U];      // 512 B
-shared float uVal[MAX_U * 16u]; // 8,192 B (exact FP32!) -> ~19.7 KB total (3 WGs/CU)
+const uint TILE_OUT_CAP = 128u;
+shared uvec2 Wp[TN * KP2];        // 8,704 B (reused for coopMatStore)
+shared uvec2 Ap[TM * KP2];        // 2,176 B
+shared float tokScale[TM];        //    64 B
+shared uint tokNo[TM];            //    64 B
+shared uint tileOutN;
+shared uvec2 tileOut[TILE_OUT_CAP]; // 1,024 B -> ~12.0 KB total (5 WGs/CU)
 
 uint splat_byte(uint b) {
   uint x = b & 0xFFu;
@@ -47,11 +47,6 @@ uint nib_spread(uint two) {
 uint nib_spread_hi(uint w) {
   uint x = ((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u);
   return (x | (x << 4)) & 0x0F0F0F0Fu;
-}
-int weight_at(uint64_t row, uint c) {
-  uint q = (uint(U8(p.w + row * (p.K / 2u)).v[c / 2u]) >> (4u * (c % 2u))) & 15u;
-  uint r = (uint(U8(p.corr + row * (p.K / 16u)).v[c / 16u]) >> (4u * ((c / 8u) % 2u))) & 15u;
-  return clamp(16 * (int(q) - (q >= 8u ? 16 : 0)) + int(r) - (r >= 8u ? 16 : 0), -128, 127);
 }
 
 void decode_block(uvec4 cw, uint rr, uint dstBase) {
@@ -80,8 +75,19 @@ void main() {
   }
   barrier();
 
+  uint anyNo = 0u;
+  [[unroll]] for (uint t = 0u; t < TM; ++t) if (t < nt) anyNo = max(anyNo, tokNo[t]);
+
+  uint oCur = 0u;
+  uint oEnd = (sg == 0u && lane < nt) ? tokNo[lane] : 0u;
+  uint64_t oA8 = p.a8 + uint64_t(t0 + min(lane, nt - 1u)) * A8_REC_STRIDE;
+  uint oNextC = (sg == 0u && lane < nt && oEnd > 0u) ? U32(oA8 + 8u).v[0] : 0xFFFFFFFFu;
+
   coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
       coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+  float sp0 = 0.0, sp1 = 0.0, sp2 = 0.0, sp3 = 0.0;
+  float sp4 = 0.0, sp5 = 0.0, sp6 = 0.0, sp7 = 0.0;
 
   uint wr0 = tid >> 2u, wb = tid & 3u;
   uint wr1 = wr0 + 32u;
@@ -89,32 +95,64 @@ void main() {
   uint64_t wrow1 = uint64_t(p.rowBase) + min(n0 + wr1, p.rows - 1u);
   uint64_t shiW0 = p.w + wrow0 * (p.K / 2u) + wb * 16u;
   uint64_t shiW1 = p.w + wrow1 * (p.K / 2u) + wb * 16u;
-  uint64_t shiC0 = p.corr + wrow0 * (p.K / 16u) + wb * 2u;
-  uint64_t shiC1 = p.corr + wrow1 * (p.K / 16u) + wb * 2u;
+  uint64_t shiC0 = p.corr + wrow0 * (p.K / 16u) + wb * 8u;
+  uint64_t shiC1 = p.corr + wrow1 * (p.K / 16u) + wb * 8u;
 
   uint ar = tid >> 3u, aq = tid & 7u;
   uint64_t abase = p.a8 + uint64_t(t0 + min(ar, nt - 1u)) * A8_REC_STRIDE + A8_CODES + aq * 16u;
 
   uvec4 cw0 = V4(shiW0).v[0];
   uvec4 cw1 = V4(shiW1).v[0];
-  uint rr0 = uint(U16(shiC0).v[0]);
-  uint rr1 = uint(U16(shiC1).v[0]);
+  uvec2 cr0 = V2U(shiC0).v[0];
+  uvec2 cr1 = V2U(shiC1).v[0];
   uvec4 na = V4(abase).v[0];
+  uint laneBase = lane & ~3u;
+  uint col = lane & 15u;
+  uint halfId = lane >> 4u;
+  uint wRowBase = (sg * 16u + col) * KP2;
 
   for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    uint sub = (k0 >> 7u) & 3u;
+    uint c0x = subgroupShuffle(cr0.x, laneBase | sub);
+    uint c0y = subgroupShuffle(cr0.y, laneBase | sub);
+    uint c1x = subgroupShuffle(cr1.x, laneBase | sub);
+    uint c1y = subgroupShuffle(cr1.y, laneBase | sub);
+    uint w0c = (wb < 2u) ? c0x : c0y;
+    uint w1c = (wb < 2u) ? c1x : c1y;
+    uint rr0 = ((wb & 1u) == 0u) ? (w0c & 0xFFFFu) : (w0c >> 16u);
+    uint rr1 = ((wb & 1u) == 0u) ? (w1c & 0xFFFFu) : (w1c >> 16u);
+    uint kn = min(k0 + KS, p.K - KS);
+
     barrier();
     decode_block(cw0, rr0, wr0 * KP2 + wb * 4u);
+    cw0 = V4(shiW0 + (kn >> 1u)).v[0];
     decode_block(cw1, rr1, wr1 * KP2 + wb * 4u);
+    cw1 = V4(shiW1 + (kn >> 1u)).v[0];
+    if (sub == 3u) {
+      uint knC = min(k0 + KS, p.K - 512u);
+      cr0 = V2U(shiC0 + (knC >> 4u)).v[0];
+      cr1 = V2U(shiC1 + (knC >> 4u)).v[0];
+    }
     Ap[ar * KP2 + aq * 2u + 0u] = na.xy;
     Ap[ar * KP2 + aq * 2u + 1u] = na.zw;
-    barrier();
-
-    uint kn = min(k0 + KS, p.K - KS);
-    cw0 = V4(shiW0 + (kn >> 1u)).v[0];
-    cw1 = V4(shiW1 + (kn >> 1u)).v[0];
-    rr0 = uint(U16(shiC0 + (kn >> 4u)).v[0]);
-    rr1 = uint(U16(shiC1 + (kn >> 4u)).v[0]);
     na = V4(abase + kn).v[0];
+
+    if (anyNo != 0u && sg == 0u) {
+      if (lane == 0u) tileOutN = 0u;
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      if (lane < 16u) {
+        while (oNextC < k0 + KS) {
+          uint slot = atomicAdd(tileOutN, 1u);
+          if (slot >= TILE_OUT_CAP) break;
+          tileOut[slot] = uvec2((lane << 8u) | (oNextC - k0),
+                                U32(oA8 + (34u + oCur) * 4u).v[0]);
+          ++oCur;
+          oNextC = (oCur < oEnd) ? U32(oA8 + (2u + oCur) * 4u).v[0] : 0xFFFFFFFFu;
+        }
+      }
+    }
+    barrier();
 
     [[unroll]] for (uint kk = 0u; kk < KS; kk += 16u) {
       coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
@@ -123,95 +161,73 @@ void main() {
       coopMatLoad(b, Wp, (sg * 16u) * KP2 + kk / 8u, KP2, gl_CooperativeMatrixLayoutColumnMajor);
       acc = coopMatMulAdd(a, b, acc);
     }
+
+    if (anyNo != 0u) {
+      uint tn = tileOutN;
+      while (tn != 0u) {
+        uint cnt = min(tn, TILE_OUT_CAP);
+        for (uint i = 0u; i < cnt; ++i) {
+          uvec2 entry = tileOut[i];
+          uint t = entry.x >> 8u;
+          if ((t >> 3u) == halfId) {
+            uint lc = entry.x & 127u;
+            uvec2 wpair = Wp[wRowBase + (lc >> 3u)];
+            uint wword = ((lc & 4u) == 0u) ? wpair.x : wpair.y;
+            float prod = float(bitfieldExtract(int(wword), int((lc & 3u) * 8u), 8)) * uintBitsToFloat(entry.y);
+            uint tk = t & 7u;
+            if (tk == 0u) sp0 += prod;
+            else if (tk == 1u) sp1 += prod;
+            else if (tk == 2u) sp2 += prod;
+            else if (tk == 3u) sp3 += prod;
+            else if (tk == 4u) sp4 += prod;
+            else if (tk == 5u) sp5 += prod;
+            else if (tk == 6u) sp6 += prod;
+            else sp7 += prod;
+          }
+        }
+        if (tn <= TILE_OUT_CAP) break;
+        barrier();
+        if (sg == 0u) {
+          if (lane == 0u) tileOutN = 0u;
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+          if (lane < 16u) {
+            while (oNextC < k0 + KS) {
+              uint slot = atomicAdd(tileOutN, 1u);
+              if (slot >= TILE_OUT_CAP) break;
+              tileOut[slot] = uvec2((lane << 8u) | (oNextC - k0),
+                                    U32(oA8 + (34u + oCur) * 4u).v[0]);
+              ++oCur;
+              oNextC = (oCur < oEnd) ? U32(oA8 + (2u + oCur) * 4u).v[0] : 0xFFFFFFFFu;
+            }
+          }
+        }
+        barrier();
+        tn = tileOutN;
+      }
+    }
   }
   barrier();
 
-  uint anyNo = 0u;
-  [[unroll]] for (uint t = 0u; t < TM; ++t) if (t < nt) anyNo = max(anyNo, tokNo[t]);
-
-  uint col = lane & 15u;
-  uint halfId = lane >> 4u;
   uint nA = sg * 16u + col;
   bool okA = n0 + nA < p.rows;
   uint64_t rA = uint64_t(p.rowBase) + n0 + nA;
   float soA = okA ? bf16_at(p.scaleOut, uint(rA)) : 0.0;
 
   coopMatStore(acc, Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
 
-  if (anyNo == 0u) {
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    for (uint e = lane; e < 256u; e += 32u) {
-      uint t = e >> 4u;
-      bool tOk = t < nt;
-      float sc = tOk ? tokScale[t] : 0.0;
-      uvec2 pairA = Wp[sg * 128u + (e >> 1u)];
-      int cA = int((e & 1u) == 0u ? pairA.x : pairA.y);
-      float vA = (tOk && okA) ? (float(cA) * sc) * soA : 0.0;
-      if (OUT_FP16 == 0u) {
-        if (tOk && okA) F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
-      } else {
-        float c0 = clamp(vA, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
-        if ((lane & 1u) == 0u && tOk && okA)
-          U32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
-      }
-    }
-    return;
-  }
-
-  // Zero uVal in parallel across all 128 threads, then build deduplicated union on tid == 0
-  for (uint i = tid; i < MAX_U * 16u; i += 128u) uVal[i] = 0.0;
-  barrier();
-  if (tid == 0u) {
-    uint uc = 0u;
-    bool overflow = false;
-    for (uint t = 0u; t < nt; ++t) {
-      uint no = tokNo[t];
-      if (no == 0u) continue;
-      uint64_t a8 = p.a8 + uint64_t(t0 + t) * A8_REC_STRIDE;
-      for (uint q = 0u; q < no; ++q) {
-        uint c = U32(a8 + (2u + q) * 4u).v[0];
-        uint idx = uc;
-        for (uint u = 0u; u < uc; ++u) {
-          if (uCol[u] == c) { idx = u; break; }
-        }
-        if (idx == uc) {
-          if (uc >= MAX_U) { overflow = true; break; }
-          uCol[uc++] = c;
-        }
-        uVal[idx * 16u + t] = F32(a8 + (34u + q) * 4u).v[0];
-      }
-      if (overflow) break;
-    }
-    uCount = overflow ? 0xFFFFFFFFu : uc;
-  }
-  barrier();
-
-  uint uc = uCount;
-  if (uc != 0xFFFFFFFFu) {
-    float sp[16];
-    [[unroll]] for (uint t = 0u; t < 16u; ++t) sp[t] = 0.0;
-    uint u = halfId;
-    for (; u + 6u < uc; u += 8u) {
-      float w0 = okA ? float(weight_at(rA, uCol[u + 0u])) : 0.0;
-      float w1 = okA ? float(weight_at(rA, uCol[u + 2u])) : 0.0;
-      float w2 = okA ? float(weight_at(rA, uCol[u + 4u])) : 0.0;
-      float w3 = okA ? float(weight_at(rA, uCol[u + 6u])) : 0.0;
-      uint b0 = (u + 0u) * 16u, b1 = (u + 2u) * 16u, b2 = (u + 4u) * 16u, b3 = (u + 6u) * 16u;
-      [[unroll]] for (uint t = 0u; t < 16u; ++t)
-        sp[t] = fma(w0, uVal[b0 + t], fma(w1, uVal[b1 + t], fma(w2, uVal[b2 + t], fma(w3, uVal[b3 + t], sp[t]))));
-    }
-    for (; u < uc; u += 2u) {
-      float wv = okA ? float(weight_at(rA, uCol[u])) : 0.0;
-      uint base = u * 16u;
-      [[unroll]] for (uint t = 0u; t < 16u; ++t) sp[t] = fma(wv, uVal[base + t], sp[t]);
-    }
-    [[unroll]] for (uint t = 0u; t < 16u; ++t) sp[t] += subgroupShuffleXor(sp[t], 16u);
-    for (uint t = halfId; t < nt; t += 2u) {
+  uint tBase = halfId * 8u;
+  [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+    uint t = tBase + k;
+    if (t < nt) {
+      float spk = (k == 0u) ? sp0 : (k == 1u) ? sp1 : (k == 2u) ? sp2 : (k == 3u) ? sp3 :
+                  (k == 4u) ? sp4 : (k == 5u) ? sp5 : (k == 6u) ? sp6 : sp7;
       uint e = t * 16u + col;
       uvec2 pairA = Wp[sg * 128u + (e >> 1u)];
       int cA = int((e & 1u) == 0u ? pairA.x : pairA.y);
-      float vA = okA ? (float(cA) * tokScale[t] + sp[t]) * soA : 0.0;
+      float vA = okA ? (float(cA) * tokScale[t] + spk) * soA : 0.0;
       if (OUT_FP16 == 0u) {
         if (okA) F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
       } else {
@@ -219,44 +235,6 @@ void main() {
         if ((lane & 1u) == 0u && okA)
           U32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
       }
-    }
-    return;
-  }
-
-  // Fallback (> 128 unique outlier cols)
-  uint halfBase = lane & 16u;
-  for (uint e = lane; e < 256u; e += 32u) {
-    uint t = e >> 4u;
-    bool tOk = t < nt;
-    uint no = tOk ? tokNo[t] : 0u;
-    uint maxNo = subgroupMax(no);
-    float spA = 0.0;
-    if (maxNo != 0u) {
-      uint64_t a8 = p.a8 + uint64_t(t0 + t) * A8_REC_STRIDE;
-      for (uint q0 = 0u; q0 < maxNo; q0 += 16u) {
-        bool qIn = tOk && (q0 + col < no);
-        uint myCol = qIn ? U32(a8 + (2u + q0 + col) * 4u).v[0] : 0u;
-        float myVl = qIn ? F32(a8 + (34u + q0 + col) * 4u).v[0] : 0.0;
-        uint qEnd = min(16u, maxNo - q0);
-        for (uint q = 0u; q < qEnd; ++q) {
-          if (tOk && q0 + q < no) {
-            uint c = subgroupShuffle(myCol, halfBase + q);
-            float vl = subgroupShuffle(myVl, halfBase + q);
-            if (okA) spA = fma(float(weight_at(rA, c)), vl, spA);
-          }
-        }
-      }
-    }
-    float sc = tOk ? tokScale[t] : 0.0;
-    uvec2 pairA = Wp[sg * 128u + (e >> 1u)];
-    int cA = int((e & 1u) == 0u ? pairA.x : pairA.y);
-    float vA = (tOk && okA) ? (float(cA) * sc + spA) * soA : 0.0;
-    if (OUT_FP16 == 0u) {
-      if (tOk && okA) F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
-    } else {
-      float c0 = clamp(vA, -65504.0, 65504.0), c1 = subgroupShuffleXor(c0, 1u);
-      if ((lane & 1u) == 0u && tOk && okA)
-        U32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 2u).v[0] = packHalf2x16(vec2(c0, c1));
     }
   }
 }

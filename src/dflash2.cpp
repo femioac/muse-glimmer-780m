@@ -215,7 +215,7 @@ Dflash2Engine::Dflash2Engine(const std::filesystem::path &ggufPath, const std::f
   pipe_["quant_swiglu_19968"] = mk("muse_quant_wide", sizeof(QuantWidePush), {3u, 1u, 0u});
   pipe_["quant_33280"] = mk("muse_quant_wide", sizeof(QuantWidePush), {5u, 0u, 0u});
 
-  pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec4k});
+  pipe_["shi4_m16_4096"] = mk("gemm_shi4_m16_k256", sizeof(GemmShi4M16Push), {0u, Rec4k});
   pipe_["shi4_m16_6656"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec6k});
   pipe_["shi4_m16_19968"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec20k});
   pipe_["shi4_m16_33280"] = mk("gemm_shi4_m16", sizeof(GemmShi4M16Push), {0u, Rec33k});
@@ -331,7 +331,8 @@ void Dflash2Engine::linear_shi4(const std::string &wname, uint64_t inAddr, uint3
   if (T <= 16u) {
     GemmShi4M16Push gp{addr(w.core), addr(w.corr), a8, addr(w.scaleOut), outAddr, K, N, rowBase, T, N, 0u};
     const char *pname = (K == 4096u) ? "shi4_m16_4096" : (K == 6656u) ? "shi4_m16_6656" : (K == 19968u) ? "shi4_m16_19968" : "shi4_m16_33280";
-    gpu_.dispatch(pipe_.at(pname), gp, (N + 63u) / 64u, 1u);
+    const uint32_t tn = (K == 4096u) ? 32u : 64u;
+    gpu_.dispatch(pipe_.at(pname), gp, (N + tn - 1u) / tn, 1u);
   } else {
     GemmPush gp{addr(w.core), a8, addr(w.scaleOut), outAddr, 0, 0, addr(w.corr), 0, K, N, N, rowBase, T, N, 0, 0, 0};
     gpu_.dispatch(pipe_.at(K == 33280u ? "shi4_m128_33280" : "shi4_m128_6656"), gp, (N + 127u) / 128u, (T + 127u) / 128u);

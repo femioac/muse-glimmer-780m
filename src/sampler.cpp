@@ -54,9 +54,32 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
       out.items.push_back({top.second, 1.0});
     return out;
   }
+  if (n == 0)
+    return out;
   uint32_t k = p.topK ? std::min(p.topK, n) : std::min<uint32_t>(n, 1024);
   std::vector<std::pair<float, uint32_t>> c;
-  if (allow && allow->narrow) {
+  if (!allow) {
+    // Min-heap of size k (front = worst kept under `better`): bit-identical to partial_sort,
+    // without allocating a 200K-element pair buffer per verified token.
+    const bool noPen = (p.repetition == 1.0f || p.repetition <= 0.0f) && p.presence == 0.0f;
+    c.reserve(k);
+    for (uint32_t i = 0; i < n; ++i) {
+      float v = noPen ? logits[i] : value(i);
+      if (c.size() < k) {
+        c.push_back({v, tokId(i)});
+        if (c.size() == k)
+          std::make_heap(c.begin(), c.end(), better);
+      } else if (v >= c.front().first) {
+        std::pair<float, uint32_t> cand{v, tokId(i)};
+        if (better(cand, c.front())) {
+          std::pop_heap(c.begin(), c.end(), better);
+          c.back() = cand;
+          std::push_heap(c.begin(), c.end(), better);
+        }
+      }
+    }
+    std::sort(c.begin(), c.end(), better);
+  } else if (allow->narrow) {
     // Few tokens pass (a grammar inside a tool call): filter the whole vocabulary first.
     for (uint32_t i = 0; i < n; ++i)
       if ((*allow)(tokId(i)))
@@ -65,27 +88,29 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
     c.resize(n);
     for (uint32_t i = 0; i < n; ++i)
       c[i] = {value(i), tokId(i)};
-    if (allow) {
-      // Most tokens pass: keep the k best that do, looking among the best candidates first and
-      // checking every token only when too few of those are allowed.
-      const uint32_t m = std::min(n, std::max<uint32_t>(4 * k, 256));
-      std::partial_sort(c.begin(), c.begin() + m, c.end(), better);
-      std::vector<std::pair<float, uint32_t>> kept;
-      for (uint32_t i = 0; i < m && kept.size() < k; ++i)
+    // Most tokens pass: keep the k best that do, looking among the best candidates first and
+    // checking every token only when too few of those are allowed.
+    const uint32_t m = std::min(n, std::max<uint32_t>(4 * k, 256));
+    std::partial_sort(c.begin(), c.begin() + m, c.end(), better);
+    std::vector<std::pair<float, uint32_t>> kept;
+    for (uint32_t i = 0; i < m && kept.size() < k; ++i)
+      if ((*allow)(c[i].second))
+        kept.push_back(c[i]);
+    if (kept.size() < k)
+      for (uint32_t i = m; i < n; ++i)
         if ((*allow)(c[i].second))
           kept.push_back(c[i]);
-      if (kept.size() < k)
-        for (uint32_t i = m; i < n; ++i)
-          if ((*allow)(c[i].second))
-            kept.push_back(c[i]);
-      c = std::move(kept);
-    }
+    c = std::move(kept);
   }
   if (c.empty())
     return out;   // nothing allowed
-  k = std::min<uint32_t>(k, uint32_t(c.size()));
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), better);
-  c.resize(k);
+  if (allow) {
+    k = std::min<uint32_t>(k, uint32_t(c.size()));
+    std::partial_sort(c.begin(), c.begin() + k, c.end(), better);
+    c.resize(k);
+  } else {
+    k = uint32_t(c.size());
+  }
   double mx = c[0].first, z = 0;
   std::vector<double> pr(k);
   for (uint32_t i = 0; i < k; ++i)
