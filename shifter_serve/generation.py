@@ -25,6 +25,7 @@ from compaction import (
 )
 from .engine import (
     CAND_SLOT,
+    ClientGone,
     Engine,
     FEED_CHUNK,
     FG_SAVE_SLOT,
@@ -967,7 +968,8 @@ class Model:
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
-            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None):
+            reasoning_budget=None, serial=None, preuser_split=None, client_sock=None, client_gone=None,
+            *, stats_out=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
@@ -991,18 +993,22 @@ class Model:
             def force_token():
                 return close_id if budget["active"] and budget["left"] <= 0 else None
         with e.lock:
+            if client_gone is not None and client_gone():
+                raise ClientGone
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress, images=images)
+                                      allow_spec=not stops, progress_cb=on_progress, images=images,
+                                      client_sock=client_sock, client_gone=client_gone)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, preuser_split=preuser_split,
                                 progress_cb=on_progress, images=images,
-                                preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
+                                preempted=(lambda: e.fg_serial != serial) if serial is not None else None,
+                                client_sock=client_sock, client_gone=client_gone)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
                                  reasoning_budget=force_token if budget is not None else None,
@@ -1015,6 +1021,8 @@ class Model:
             clean = False  # False => the consumer vanished mid-decode (client gone)
             try:
                 for item in gen:
+                    if client_gone is not None and client_gone():
+                        raise ClientGone
                     if serial is not None and e.fg_serial != serial:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break

@@ -1,13 +1,14 @@
 """HTTP request handling for the shifter-780m server."""
 
 import json
+import socket
 import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote
 
-from shifter_serve.engine import ClientGone, Preempted
+from shifter_serve.engine import ClientGone, Preempted, _socket_disconnected
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, MuseParser, parse_tool_calls
 from shifter_serve import responses as responses_api
@@ -157,6 +158,18 @@ class Handler(BaseHTTPRequestHandler):
     _stream_open = False   # a chunked response is in progress
     _responded = False     # a complete response (stream or JSON) was already sent
 
+    def _client_sock(self):
+        sock = getattr(self, "connection", None)
+        if not isinstance(sock, socket.socket):
+            return None
+        try:
+            return sock if sock.fileno() >= 0 else None
+        except OSError:
+            return None
+
+    def _client_gone(self):
+        return _socket_disconnected(self._client_sock())
+
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
 
@@ -237,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             # Client switched sessions/reloaded mid-stream; generation stops and the
             # engine is rolled back to the prompt state, so nothing to report.
+            self.close_connection = True
             sys.stderr.write("chat: client disconnected mid-stream\n")
         except (BrokenPipeError, ConnectionError):
             pass  # client hung up; the connection is gone, nothing left to report
@@ -409,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
         query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
         finish = None
+        client_sock = self._client_sock()
+        client_gone = self._client_gone if client_sock is not None else None
         if m.is_inkling or getattr(m, "is_muse", False):
             if getattr(m, "is_muse", False):
                 ip = MuseParser(initial_mode="header", tools=body.get("tools"))
@@ -419,6 +435,7 @@ class Handler(BaseHTTPRequestHandler):
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
                                     on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                    client_sock=client_sock, client_gone=client_gone,
                                     stats_out=stats):
                 if fin:
                     finish = fin
@@ -446,7 +463,9 @@ class Handler(BaseHTTPRequestHandler):
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats):
+                                reasoning_budget=budget,
+                                client_sock=client_sock, client_gone=client_gone,
+                                stats_out=stats):
             text += delta
             if fin:
                 finish = fin

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <optional>
@@ -107,6 +108,12 @@ static GrammarSpec parse_grammar(const json &gj) {
   return spec;
 }
 
+static volatile sig_atomic_t g_cancel_feed = 0;
+
+static void handle_sigusr1(int) {
+  g_cancel_feed = 1;
+}
+
 static void reply(const json &j) {
   std::string s = j.dump();
   std::fwrite(s.data(), 1, s.size(), stdout);
@@ -115,6 +122,11 @@ static void reply(const json &j) {
 }
 
 int serve_stdio(Model &m) {
+  struct sigaction sa{};
+  sa.sa_handler = handle_sigusr1;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &sa, nullptr);
   std::string line;
   std::mt19937_64 rng(0x5eed);
   SampleParams sp;
@@ -141,7 +153,7 @@ int serve_stdio(Model &m) {
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"cancel_feed", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -151,7 +163,8 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()},
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"cancel_feed", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -191,10 +204,15 @@ int serve_stdio(Model &m) {
         pendingTok.reset();
         auto t0 = std::chrono::steady_clock::now();
         auto lastEmit = t0;
+        g_cancel_feed = 0;
         struct ProgressGuard {
           Model &m;
-          ~ProgressGuard() { m.set_progress_cb({}); }
+          ~ProgressGuard() {
+            m.set_progress_cb({});
+            m.set_cancel_cb({});
+          }
         } pg{m};
+        m.set_cancel_cb([]() { return g_cancel_feed != 0; });
         m.set_progress_cb([&](uint32_t done, uint32_t total) {
           auto now = std::chrono::steady_clock::now();
           if (std::chrono::duration<double>(now - lastEmit).count() >= 0.5) {
@@ -203,27 +221,34 @@ int serve_stdio(Model &m) {
             lastEmit = now;
           }
         });
-        if (r.contains("images") && r["images"].is_array() && !r["images"].empty()) {
-          if (!m.vision_enabled() || !m.vision())
-            throw std::runtime_error("feed with images requires --mmproj");
-          std::vector<ImageSpan> spans;
-          const uint32_t factor = m.vision()->patch_size() * m.vision()->spatial_merge();
-          for (const auto &im : r["images"]) {
-            ImageSpan spn;
-            spn.tokenOffset = im.at("offset").get<uint32_t>();
-            uint32_t w = im.at("width").get<uint32_t>();
-            uint32_t h = im.at("height").get<uint32_t>();
-            std::vector<uint8_t> rgb = decode_b64(im.at("rgb_b64").get<std::string>());
-            if (rgb.size() != size_t(w) * h * 3u)
-              throw std::runtime_error("image rgb_b64 byte length mismatch");
-            spn.nx = w / factor;
-            spn.ny = h / factor;
-            m.vision()->encode_rgb_u8(rgb.data(), w, h, spn.emb);
-            spans.push_back(std::move(spn));
+        try {
+          if (r.contains("images") && r["images"].is_array() && !r["images"].empty()) {
+            if (!m.vision_enabled() || !m.vision())
+              throw std::runtime_error("feed with images requires --mmproj");
+            std::vector<ImageSpan> spans;
+            const uint32_t factor = m.vision()->patch_size() * m.vision()->spatial_merge();
+            for (const auto &im : r["images"]) {
+              if (g_cancel_feed) throw PrefillCancelled{};
+              ImageSpan spn;
+              spn.tokenOffset = im.at("offset").get<uint32_t>();
+              uint32_t w = im.at("width").get<uint32_t>();
+              uint32_t h = im.at("height").get<uint32_t>();
+              std::vector<uint8_t> rgb = decode_b64(im.at("rgb_b64").get<std::string>());
+              if (rgb.size() != size_t(w) * h * 3u)
+                throw std::runtime_error("image rgb_b64 byte length mismatch");
+              spn.nx = w / factor;
+              spn.ny = h / factor;
+              m.vision()->encode_rgb_u8(rgb.data(), w, h, spn.emb);
+              spans.push_back(std::move(spn));
+            }
+            m.prefill_multimodal(ids, spans);
+          } else {
+            m.prefill(ids);
           }
-          m.prefill_multimodal(ids, spans);
-        } else {
-          m.prefill(ids);
+        } catch (const PrefillCancelled &) {
+          m.clear_logits();
+          reply({{"cancelled", true}, {"pos", m.position()}});
+          continue;
         }
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (auto tm = m.last_timing(); !tm.empty()) {

@@ -4,6 +4,9 @@ import base64
 import hashlib
 import json
 import os
+import select
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -37,6 +40,20 @@ KV_SLAB_POSITIONS = 4096  # KV memory is bound in slabs: growth is rounded up to
 _mem_available = None  # test hook: replaces _mem_available_mib when set
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+
+
+def _socket_disconnected(sock):
+    if sock is None:
+        return False
+    try:
+        r, _, x = select.select([sock], [], [sock], 0)
+        if not r and not x:
+            return False
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
 
 
 class ClientGone(Exception):
@@ -772,14 +789,89 @@ class Engine:
                         "height": im["height"], "rgb_b64": im["rgb_b64"]})
         return out
 
-    def _feed_slice(self, prompt_keys, start, end, images=None):
+    def _feed_slice(self, prompt_keys, start, end, images=None, client_sock=None, preempted=None):
         ids = self._raw_ids(prompt_keys[start:end])
         imgs = self._slice_images(images, start, end)
+        req = {"op": "feed", "ids": ids}
         if imgs:
-            return self.call(op="feed", ids=ids, images=imgs)
-        return self.call(op="feed", ids=ids)
+            req["images"] = imgs
+        if not (self.caps.get("cancel_feed") and (client_sock is not None or preempted is not None) and self.p is not None):
+            return self.call(**req)
+        pid = self.p.pid
+        wake_r, wake_w = os.pipe()
+        lock = threading.Lock()
+        state = {"done": False, "reason": None}
 
-    def _feed_range(self, prompt, start, end, images=None, preempted=None, base=0):
+        def watch():
+            watch_sock = client_sock
+            while True:
+                rlist = [wake_r] + ([watch_sock] if watch_sock is not None else [])
+                xlist = [watch_sock] if watch_sock is not None else []
+                try:
+                    r, _, x = select.select(rlist, [], xlist, 0.1 if preempted is not None else None)
+                except (OSError, ValueError):
+                    if watch_sock is not None:
+                        with lock:
+                            if not state["done"]:
+                                state["reason"] = "client_gone"
+                                try:
+                                    os.kill(pid, signal.SIGUSR1)
+                                except OSError:
+                                    pass
+                    return
+                if wake_r in r:
+                    return
+                if watch_sock is not None and (watch_sock in r or watch_sock in x):
+                    if _socket_disconnected(watch_sock):
+                        with lock:
+                            if not state["done"]:
+                                state["reason"] = "client_gone"
+                                try:
+                                    os.kill(pid, signal.SIGUSR1)
+                                except OSError:
+                                    pass
+                        return
+                    # Readable non-EOF bytes: stop watching socket to avoid spinning.
+                    watch_sock = None
+                    if preempted is None:
+                        return
+                if preempted is not None and preempted():
+                    with lock:
+                        if not state["done"]:
+                            state["reason"] = "preempted"
+                            try:
+                                os.kill(pid, signal.SIGUSR1)
+                            except OSError:
+                                pass
+                    return
+
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        try:
+            msg = self.call(**req)
+        finally:
+            with lock:
+                state["done"] = True
+            try:
+                os.write(wake_w, b"x")
+            except OSError:
+                pass
+            t.join(timeout=5.0)
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if state["reason"] == "client_gone":
+            raise ClientGone
+        if state["reason"] == "preempted":
+            raise Preempted
+        if msg.get("cancelled"):
+            raise ClientGone
+        return msg
+
+    def _feed_range(self, prompt, start, end, images=None, preempted=None, base=0,
+                    client_sock=None, client_gone=None):
         """Feed [start, end) so a newer request can preempt a long prefill
         between chunks (only with --preempt). Without preemption the whole
         range goes in a single feed call: chunking costs ~30% prefill
@@ -787,23 +879,33 @@ class Engine:
         pos = start
         chunk = self.preempt_chunk if self.preempt else end - start
         while pos < end:
+            if client_gone is not None and client_gone():
+                raise ClientGone
+            if preempted is not None and preempted():
+                raise Preempted
             stop = min(pos + chunk, end)
             if stop < end:
                 for im in (images or ()):
                     s1 = im["offset"] + im["n_vis"]
                     if im["offset"] < stop < s1:
                         stop = min(s1, end)
-            self._feed_slice(prompt, pos, stop, images=images)
+            if client_sock is not None or (preempted is not None and self.caps.get("cancel_feed")):
+                self._feed_slice(prompt, pos, stop, images=images,
+                                 client_sock=client_sock, preempted=preempted)
+            else:
+                self._feed_slice(prompt, pos, stop, images=images)
             pos = stop
             if self._progress_ctx is not None:
                 # Engine progress is relative to the current feed call; keep the
                 # running total so chunked prefills report cumulative progress.
                 self._progress_ctx["base"] = base + (pos - start)
+            if client_gone is not None and client_gone():
+                raise ClientGone
             if preempted is not None and preempted():
                 raise Preempted
 
     def prepare(self, prompt, split=None, sys_split=None, query_split=None, preuser_split=None,
-                progress_cb=None, images=None, preempted=None):
+                progress_cb=None, images=None, preempted=None, client_sock=None, client_gone=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
         Uses four cache tiers:
@@ -852,10 +954,17 @@ class Engine:
                 if 0 < n < len(prompt) and n > best_len and prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 2, kind, i
 
-        if best_kind != "live":
+        if self.tokens and best_kind != "live":
+            n_min = min(len(self.tokens), len(prompt))
+            div = next((i for i in range(n_min) if self.tokens[i] != prompt[i]), n_min)
+            sys.stderr.write(
+                f"cache: live@{len(self.tokens)} diverged at token {div}/{len(prompt)} "
+                f"(fallback: {best_kind}@{best_len})\n"
+            )
             self._park_live(prompt, keep=best_ref if best_kind.startswith("session") else None)
         if best_kind in ("session", "session_split"):
             self.active = {}
+            self.prompt_snapshot = None
             done = self._resume_session(best_ref, best_kind == "session_split")
             if done:
                 self.last_cache = f"session@{done}"
@@ -873,12 +982,14 @@ class Engine:
                 done = best_len
                 self._touch_disk_pin(best_ref)
                 self.active = {}
+                self.prompt_snapshot = None
                 self.last_cache = f"disk@{done}"
             else:
                 self.disk_pins.pop(best_ref, None)
                 self.call(op="reset")
                 done = 0
                 self.active = {}
+                self.prompt_snapshot = None
                 self.last_cache = "miss"
         elif best_kind == "live":
             done = best_len
@@ -894,11 +1005,13 @@ class Engine:
             self.pinned[best_ref]["last_used"] = time.monotonic()
             self._touch_disk_pin(self.pinned[best_ref].get("key"))
             self.active = {}
+            self.prompt_snapshot = None
             self.last_cache = f"pinned@{done}"
         else:
             self.call(op="reset")
             done = 0
             self.active = {}
+            self.prompt_snapshot = None
             self.last_cache = "miss"
 
         # Ordered checkpoints to capture while advancing from `done` to `len(prompt)`.
@@ -935,7 +1048,8 @@ class Engine:
             for pos in sorted(checkpoints):
                 kind = checkpoints[pos]
                 if done < pos:
-                    self._feed_range(prompt, done, pos, images=images, preempted=preempted, base=fed)
+                    self._feed_range(prompt, done, pos, images=images, preempted=preempted, base=fed,
+                                     client_sock=client_sock, client_gone=client_gone)
                     fed += pos - done
                     self._progress_ctx["base"] = fed
                     done = pos
@@ -970,20 +1084,19 @@ class Engine:
                         last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
             if done < len(prompt):
-                self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed)
+                self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed,
+                                 client_sock=client_sock, client_gone=client_gone)
                 fed += len(prompt) - done
             completed = True
-        except Preempted:
-            # A newer request superseded this one. The KV over prompt[:done] is
-            # consistent, so any snapshot taken along that prefix (a checkpoint of
-            # this prepare, an older `active` one, or the previous end-of-prompt
-            # rewind point) is still valid: rewind to the longest one, so the next
-            # request (often this conversation, edited) does not prefill it all again.
+        except (Preempted, ClientGone) as exc:
+            why = "client disconnected" if isinstance(exc, ClientGone) else "preempted"
             cands = [(s, t) for s, t in self.active.items()]
             if last_ck is not None:
                 cands.append(last_ck)
             if self.prompt_snapshot is not None:
                 cands.append((PROMPT_SAVE_SLOT, self.prompt_snapshot))
+            for slot, rec in self.pinned.items():
+                cands.append((slot, rec["tokens"]))
             for slot, toks in sorted(cands, key=lambda c: len(c[1]), reverse=True):
                 if 0 < len(toks) <= done and prompt[:len(toks)] == toks:
                     if self.call(op="restore", slot=slot).get("ok"):
@@ -991,12 +1104,13 @@ class Engine:
                         self.active = {s: t for s, t in self.active.items()
                                        if len(t) <= len(toks) and prompt[:len(t)] == t}
                         self.prompt_snapshot = None
-                        sys.stderr.write(f"chat: preempted during prefill, rewound to {len(toks)} tokens\n")
+                        sys.stderr.write(f"chat: {why} during prefill, rewound to {len(toks)} tokens\n")
                         raise
             self.call(op="reset")
             self.tokens = []
             self.active = {}
             self.prompt_snapshot = None
+            sys.stderr.write(f"chat: {why} during prefill, reset to 0 tokens\n")
             raise
         finally:
             self._finish_progress(completed=completed)
@@ -1037,7 +1151,8 @@ class Engine:
             self.active = {}
             self.prompt_snapshot = None
 
-    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None, images=None):
+    def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None,
+                      images=None, client_sock=None, client_gone=None):
         """Run a one-shot utility request (e.g. session title) without caching it
         or clobbering the active conversation or pinned system prompts."""
         self.ensure_active_live()
@@ -1058,7 +1173,9 @@ class Engine:
             completed = False
             self._start_progress(len(prompt), 0, self.last_cache, progress_cb=progress_cb)
             try:
-                self._feed_slice(prompt, 0, len(prompt), images=images)
+                if client_gone is not None and client_gone():
+                    raise ClientGone
+                self._feed_slice(prompt, 0, len(prompt), images=images, client_sock=client_sock)
                 completed = True
             finally:
                 self._finish_progress(completed=completed)

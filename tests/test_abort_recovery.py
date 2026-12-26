@@ -398,5 +398,106 @@ class TestPreemptedHTTP(unittest.TestCase):
         self.assertTrue(h.wfile.getvalue().startswith(b"HTTP/1.1 200"))
 
 
+CANCEL_FAKE_ENGINE = r'''
+#!/usr/bin/env python3
+import json, signal, sys, time
+state = []
+snaps = {}
+cancelled = False
+def on_usr1(sig, frame):
+    global cancelled
+    cancelled = True
+signal.signal(signal.SIGUSR1, on_usr1)
+def reply(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+reply({"ready": True, "capacity": 32768, "spec_k": 0, "vision": False,
+       "caps": {"force_token": True, "cancel_feed": True}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    r = json.loads(line)
+    op = r.get("op")
+    if op == "reset":
+        state.clear()
+        reply({"pos": 0})
+    elif op == "feed":
+        cancelled = False
+        ids = r["ids"]
+        if len(ids) >= 500:
+            deadline = time.monotonic() + 5.0
+            while not cancelled and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if cancelled:
+                reply({"cancelled": True, "pos": len(state)})
+                continue
+        state.extend(ids)
+        reply({"pos": len(state)})
+    elif op == "snapshot":
+        snaps[r["slot"]] = (list(state), r.get("kv", False))
+        reply({"ok": True, "pos": len(state)})
+    elif op == "restore":
+        s = snaps.get(r["slot"])
+        if s is None:
+            reply({"ok": False})
+        else:
+            state[:] = s[0]
+            reply({"ok": True, "pos": len(state)})
+    elif op == "begin":
+        reply({"ok": True})
+    elif op == "next":
+        state.append(999)
+        reply({"tok": 999, "consumed": True, "pos": len(state)})
+    elif op == "info":
+        reply({"pos": len(state)})
+    else:
+        reply({"error": "unknown op " + str(op)})
+'''
+
+
+class TestClientDisconnectCancel(unittest.TestCase):
+    def test_client_disconnect_aborts_prefill_and_preserves_prefix(self):
+        import socket, threading, time
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, "model.gguf")
+            with open(model, "wb") as f:
+                f.write(b"x" * 128)
+            eng_py = os.path.join(tmp, "cancel_engine.py")
+            with open(eng_py, "w") as f:
+                f.write(CANCEL_FAKE_ENGINE.lstrip("\n"))
+            os.chmod(eng_py, 0o755)
+            e = serve_engine.Engine(model, 32768, eng_py, cache_dir="")
+            try:
+                p1 = list(range(100, 200))
+                self.assertEqual(e.prepare(p1), len(p1))
+                c_sock, s_sock = socket.socketpair()
+                try:
+                    t0 = time.monotonic()
+                    threading.Timer(0.05, c_sock.close).start()
+                    p2 = p1 + list(range(1000, 1600))
+                    with self.assertRaises(serve_engine.ClientGone):
+                        e.prepare(p2, client_sock=s_sock,
+                                  client_gone=lambda: serve_engine._socket_disconnected(s_sock))
+                    self.assertLess(time.monotonic() - t0, 1.0)
+                    self.assertEqual(e.tokens, p1)
+                    self.assertEqual(e.call(op="info")["pos"], len(p1))
+                    # Worker stayed alive and next request reuses the rewound prefix.
+                    self.assertEqual(e.prepare(p1 + [300, 301]), 2)
+                    self.assertEqual(e.last_cache, "live@%d" % len(p1))
+                finally:
+                    for s in (c_sock, s_sock):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+            finally:
+                if e.p is not None:
+                    e.p.kill()
+                    e.p.wait(timeout=5)
+                    for pipe in (e.p.stdin, e.p.stdout):
+                        pipe.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@
 #include "vk.hpp"
 
 #include <array>
+#include <exception>
 #include <functional>
 #include <map>
 #include <future>
@@ -52,6 +53,10 @@ struct ImageSpan {
 // comment, best first), those ids come first and the checkpoint's default proposal order follows.
 std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab);
 
+struct PrefillCancelled : std::exception {
+  const char *what() const noexcept override { return "prefill cancelled"; }
+};
+
 class Model {
 public:
   Model(const std::filesystem::path &gguf, const std::filesystem::path &spvDir, Options o);
@@ -78,7 +83,10 @@ public:
   bool vision_enabled() const { return vision_ != nullptr; }
   uint64_t kv_row_bytes() const { return (isMuse_ || kvQ8_) ? kvElemBytes_ : 512u; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
+  using CancelFn = std::function<bool()>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
+  void set_cancel_cb(CancelFn cb) { cancelCb_ = std::move(cb); }
+  void clear_logits() { lastLogits_.clear(); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
   std::vector<float> prefill_logprobs(const std::vector<uint32_t> &ids,
                                       const std::vector<uint32_t> &targets);
@@ -360,6 +368,7 @@ private:
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
                              uint32_t stepDone, uint32_t stepTotal) const {
+    if (cancelCb_ && cancelCb_()) throw PrefillCancelled{};
     if (!progressCb_ || !total || !stepTotal) return;
     uint32_t done = chunkStart + uint32_t((uint64_t(chunkLen) * stepDone) / stepTotal);
     progressCb_(std::min(done, total), total);
@@ -367,6 +376,7 @@ private:
   const std::vector<uint32_t> *lpTargets_ = nullptr;
   std::vector<float> lpOut_;
   ProgressFn progressCb_;
+  CancelFn cancelCb_;
   struct Snapshot {
     vk::Buffer state;
     vk::Buffer kv;
