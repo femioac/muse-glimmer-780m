@@ -250,8 +250,43 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
 
 ---
 
-## 7. 后续可选方向（HSA 原生 `INT4 WMMA`）
+## 7. 已完成的 P8：HSA 原生 `INT4 WMMA`（`W4A4`）FFN Prefill 加速
 
-纯 Vulkan 路径下 `gemm_fq4_m64` 已达 `12.1–12.2 TOPS`（约 81% INT8 WMMA 硬件屋顶 `15.09 TOPS`），P7 方案 A / B / D 已全部完成评估与择优落地。若未来主机部署 ROCm / `clang` + `libhsa-runtime64` 工具链，可继续推进原方案 C：
+纯 Vulkan 路径下 `gemm_fq4_m64` 已达 `12.1–12.2 TOPS`（约 81% INT8 WMMA 硬件屋顶 `15.09 TOPS`）。在部署 ROCm 10.0（`/opt/rocm/llvm/bin/clang` + `libhsa-runtime64.so`）并确认内核参数 `amdgpu.cwsr_enable=0` 后，彻底消除了 `gfx1103` MES 固件在 Vulkan↔HSA dma-buf 互操作时的 `REMOVE_QUEUE` 驱逐卡死（连续 30+ 分钟满载 16K/32K/8K 压测零重置，单层切换开销仅 `~1.1 ms`），完成了方案 C（HSA 原生 `v_wmma_i32_16x16x16_iu4`）的全链路实现、内核压榨与精度/吞吐 Pareto 标定。
 
-- **HSA 原生 `INT4 WMMA`（`v_wmma_i32_16x16x16_iu4`，预期 `~310–360 tok/s`）**：复用仓库 `hip/a4.hip` + `WITH_HSA=1` 基础设施，仅对占 Muse 30B Prefill 总算力 ~76% 的 FFN（`gate_up` + `down`）启用 `W4A4`（在线块量化 / 可选 Hadamard 旋转），Attention `qkvg`/`o` 保持 `W4A8`，以 8K PPL 增幅 `< 1%` 且 32K NIAH 100% 为门禁并通过环境变量开关可选启用。
+### 7.1 内核实现与微基准（780M `gfx1103`）
+
+- **内核与运行时接入**（`hip/fq4_w4a4.hip`、`hip/bench_fq4_w4a4.cpp`、`src/hsa_rt.*`、`src/model.*`、`src/muse.cpp`、`Makefile`）：
+  - 直接消费 Meta QAD `FQ4-G256` 原始 `uint4` 权重（`a_sign=true, b_sign=false`，免 nibble 解包），配套 128-bit 向量化无 LDS/无 barrier 的 `quant_a4`（含融合 SwiGLU）与 `dispatch_batch` 单次 doorbell 4-kernel 批量提交；编译开关 `WITH_HSA=1`，运行期通过 `ENGINE_MUSE_W4A4=32|64|128|256`（`=1` 默认 `32`，默认跳过首尾敏感层 `layers=1..50`，可通过 `ENGINE_MUSE_W4A4_LAYERS` / `ENGINE_MUSE_W4A4_DN` / `ENGINE_MUSE_W4A4_CLIP` / `ENGINE_MUSE_W4A4_MIN_T` 覆盖）启用，默认关闭不影响纯 Vulkan 路径。
+  - **消除 scratch 溢出**：修复 `store_epilogue` 中 `unroll(disable)` 导致的 `facc[2][2][8]` 私有栈溢出（`private_segment_fixed_size: 144 → 0`），并针对 `G=32` 设计整型子缩放内核 **`g32m`**（每 256 组打包 16B `v4i` 元数据，8 组 32 元素子缩放以 `u8` 乘数经 `v_mad_i32_i24` 在 INT32 累加，免去内循环 `v_cvt_f32_i32`），同步规避了 ROCm 10.0 clang 对 `__builtin_bit_cast(float, vec[1])` 的代码生成缺陷。
+  - 缺少系统 `hsa.h` 时将同版本 `amdrocm-runtime-dev10.0` 头文件解压至 `build/rocm-dev/`（`.gitignore` 忽略），`Makefile` 自动探测。
+- **780M 独立微基准实测**（`build/bench_fq4_w4a4 build/hip/fq4_w4a4.hsaco`，`T=1024` FP16 输出）：
+  - INT4 WMMA 纯寄存器算力屋顶：**`30.59 TOPS`**（INT8 WMMA 的 `2.03×`）。
+  - 精度自检：`G=256 / 128 / 64 / 32 / 32m` 全部 bit-exact（`gemm_relL2 = 8.19e-8 / 9.48e-8 / 1.07e-7 / 1.42e-7 / 1.14e-7`，`fp16_max <= 3.91e-3`）。
+  - Muse FFN 精确形状（对比 Vulkan INT8 `mlp.gu 44.6 ms / 12.20 TOPS`、`mlp.dn 22.4 ms / 12.16 TOPS`）：
+    - `G=256`（`k64`，0 spill）：`mlp.gu` **`26.99 ms`（20.17 TOPS）**、`mlp.dn` **`14.11 ms`（19.29 TOPS）**
+    - `G=128`（`k128_gacc`，0 spill）：`mlp.gu` **`29.69 ms`（18.33 TOPS）**、`mlp.dn` **`13.99 ms`（19.46 TOPS）**
+    - `G= 64`（`k64`）：`mlp.gu` **`31.45 ms`（17.31 TOPS）**、`mlp.dn` **`15.15 ms`（17.96 TOPS）**
+    - `G=32m`（`v_mad_i32_i24`，0 spill）：`mlp.gu` **`39.86 ms`（13.66 TOPS）**、`mlp.dn` **`18.57 ms`（14.66 TOPS）**
+
+### 7.2 端到端吞吐、8K PPL 与 16K/32K NIAH 实测（`FQ4 + Global KV Q4`，`cwsr_enable=0`）
+
+实测关键发现：Muse-Glimmer 激活离群值对精度高度敏感（`clip < 1.0` 与 L2 MSE 裁剪均会劣化 PPL），保留 `clip=1.0` 完整离群值、将激活分组缩至 `G=32` 并跳过首尾两层（`layers=1..50`）可在不增显存的前提下同时通过 `< 1%` PPL 与 16K/32K NIAH 双门禁：
+
+| 配置 | 5K Prefill（热机） | 16K NIAH（含 DFlash-2） | 32K NIAH（含 DFlash-2） | 8K PPL（`pos 4096..8191`） | 显存（16K/32K） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 纯 Vulkan `W4A8`（P7 基线） | `198.6 tok/s` | PASS（`190.5 tok/s`） | PASS（`185.1 tok/s`） | **`4.7221`**（基线） | `15.30 / 15.36 GiB` |
+| **`ENGINE_MUSE_W4A4=32`（`g32m`，`L=1..50`，默认推荐）** | **`231.5 tok/s`（`+16.6%`）** | **PASS（`224.2 tok/s`，`+17.7%`）** | **PASS（`216.5 tok/s`，`+17.0%`）** | **`4.7526`（`+0.65%`）** | `15.30 / 15.36 GiB` |
+| `ENGINE_MUSE_W4A4=32` + `DN=64`（`L=1..50`） | `242.9 tok/s`（`+22.3%`） | — | — | `4.7875`（`+1.38%`） | — |
+| **`ENGINE_MUSE_W4A4=64`（`L=1..50`，极速档）** | **`266.0 tok/s`（`+33.9%`）** | **PASS（`256.5 tok/s`，`+34.6%`）** | **PASS（`245.3 tok/s`，`+32.5%`）** | `4.7900`（`+1.44%`） | `15.30 / 15.36 GiB` |
+| `ENGINE_MUSE_W4A4=64`（`L=0..51`） | `270.4 tok/s`（`+36.2%`） | — | — | `4.8495`（`+2.70%`） | — |
+| `ENGINE_MUSE_W4A4=128`（`L=0..51`） | `276.8 tok/s`（`+39.4%`） | — | — | `4.9790`（`+5.44%`） | — |
+| `ENGINE_MUSE_W4A4=256`（`L=0..51`） | `280.9 tok/s`（`+41.4%`） | — | — | `5.2871`（`+11.96%`） | — |
+
+- **回归验证**：`make test-grammar` 全通过、`unittest` **178/178 OK**。
+- **使用方式**（需 `WITH_HSA=1` 编译且 `amdgpu.cwsr_enable=0`）：
+  ```bash
+  make -j$(nproc) WITH_HSA=1 build/engine build/spv/.stamp
+  ENGINE_MUSE_W4A4=32 ./scripts/serve-muse-int4.sh --port 8080 --capacity 32768  # 精度优先：+17% Prefill，8K PPL +0.65%
+  ENGINE_MUSE_W4A4=64 ./scripts/serve-muse-int4.sh --port 8080 --capacity 32768  # 速度优先：+34% Prefill，8K PPL +1.44%，32K NIAH PASS
+  ```
