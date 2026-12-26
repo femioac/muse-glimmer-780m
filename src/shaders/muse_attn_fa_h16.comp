@@ -1,7 +1,8 @@
 #version 460
-// 16-wave (512 threads) Merged-Group FlashAttention for Muse-Glimmer verify/small-T (hd=128, G=16, BN=32).
+// 16-wave (512 threads) Merged-Group FlashAttention for Muse-Glimmer (hd=128, G=16, BN=32).
 // Grid: (ceil(T/16), nkv, splits). All 16 Q heads of one KV head share a single WG and read Global K/V ONCE
-// (2x lower KV DRAM bandwidth vs 8-wave hHalf=0/1 split!). Supports FP16 (256B), Q8 (136B), and Meta QAT Q4-g32 (80B).
+// (2x lower KV DRAM bandwidth vs 8-wave hHalf=0/1 split!). Ps uses uvec2 (PS2=5, 40B/col) -> 29,184 B total LDS
+// (< 32 KB -> 2 WGs/CU = 32 waves/CU!). Supports FP16 (256B), Q8 (136B), and Meta QAT Q4-g32 (80B).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -41,10 +42,10 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const uint RS = 17u;
-const uint PS = 3u;
-const uint PB = 16u * PS; // 48 uvec4 per 16-key block
-shared uvec4 KV[32u * RS];     // 8,704 B
-shared uvec4 Ps[16u][2u * PB]; // 24,576 B (also reused for epilogue coopMatStore: 64 <= 96 uvec4/wave)
+const uint PS2 = 5u;
+const uint PB2 = 16u * PS2;
+shared uvec4 KV[32u * RS];      //  8,704 B
+shared uvec2 Ps[16u][2u * PB2]; // 20,480 B (epilogue needs 128 uvec2/wave <= 160) -> 29,184 B total
 
 uvec4 load_kv(uint64_t base, uint pos, uint c) {
   uint slot = (p.swa > 0u) ? (pos % p.capacity) : pos;
@@ -92,7 +93,6 @@ void main() {
     o[d] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
   float m = -1e30, l = 0.0;
 
-  // 512 threads load 32 rows x 16 uvec4 in 1 single pass!
   uint r_ = tid >> 4u, c_ = tid & 15u;
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
@@ -157,27 +157,31 @@ void main() {
       }
       l += lAdd + subgroupShuffleXor(lAdd, 16u);
       if (halfId == 0u) {
-        uint b0 = q_local * PS;
-        Ps[sg][b0 + 0u] = uvec4(pk0[0], pk0[1], pk0[2], pk0[3]);
-        Ps[sg][b0 + 1u] = uvec4(pk0[4], pk0[5], pk0[6], pk0[7]);
-        uint b1 = PB + q_local * PS;
-        Ps[sg][b1 + 0u] = uvec4(pk1[0], pk1[1], pk1[2], pk1[3]);
-        Ps[sg][b1 + 1u] = uvec4(pk1[4], pk1[5], pk1[6], pk1[7]);
+        uint b0 = q_local * PS2;
+        Ps[sg][b0 + 0u] = uvec2(pk0[0], pk0[1]);
+        Ps[sg][b0 + 1u] = uvec2(pk0[2], pk0[3]);
+        Ps[sg][b0 + 2u] = uvec2(pk0[4], pk0[5]);
+        Ps[sg][b0 + 3u] = uvec2(pk0[6], pk0[7]);
+        uint b1 = PB2 + q_local * PS2;
+        Ps[sg][b1 + 0u] = uvec2(pk1[0], pk1[1]);
+        Ps[sg][b1 + 1u] = uvec2(pk1[2], pk1[3]);
+        Ps[sg][b1 + 2u] = uvec2(pk1[4], pk1[5]);
+        Ps[sg][b1 + 3u] = uvec2(pk1[6], pk1[7]);
       }
     } else if (halfId == 0u) {
-      uint b0 = q_local * PS;
-      Ps[sg][b0 + 0u] = uvec4(0u);
-      Ps[sg][b0 + 1u] = uvec4(0u);
-      uint b1 = PB + q_local * PS;
-      Ps[sg][b1 + 0u] = uvec4(0u);
-      Ps[sg][b1 + 1u] = uvec4(0u);
+      uint b0 = q_local * PS2;
+      Ps[sg][b0 + 0u] = uvec2(0u); Ps[sg][b0 + 1u] = uvec2(0u);
+      Ps[sg][b0 + 2u] = uvec2(0u); Ps[sg][b0 + 3u] = uvec2(0u);
+      uint b1 = PB2 + q_local * PS2;
+      Ps[sg][b1 + 0u] = uvec2(0u); Ps[sg][b1 + 1u] = uvec2(0u);
+      Ps[sg][b1 + 2u] = uvec2(0u); Ps[sg][b1 + 3u] = uvec2(0u);
     }
 
     barrier();
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp0, bp1;
-    coopMatLoad(bp0, Ps[sg], 0u, PS, gl_CooperativeMatrixLayoutColumnMajor);
-    coopMatLoad(bp1, Ps[sg], PB, PS, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(bp0, Ps[sg], 0u, PS2, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(bp1, Ps[sg], PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
     [[unroll]] for (uint d = 0u; d < 8u; ++d) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;
       coopMatLoad(av0, KV, 0u * RS + d * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
@@ -199,16 +203,17 @@ void main() {
     }
     [[unroll]] for (uint d = 0u; d < 8u; ++d) {
       subgroupBarrier();
-      coopMatStore(o[d], Ps[sg], 0u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatStore(o[d], Ps[sg], 0u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       if (rr < rows) {
         uint dim0 = d * 16u + cc0;
         F2 dst = F2(p.part + ((pBase + uint64_t(rr) * p.nh) * 130u + 2u + dim0) * 4u);
-        vec4 v0 = uintBitsToFloat(Ps[sg][rr * 4u + (lane & 1u) * 2u]);
-        vec4 v1 = uintBitsToFloat(Ps[sg][rr * 4u + (lane & 1u) * 2u + 1u]);
-        dst.v[0] = v0.xy; dst.v[1] = v0.zw;
-        dst.v[2] = v1.xy; dst.v[3] = v1.zw;
+        uint base2 = rr * 8u + (lane & 1u) * 4u;
+        dst.v[0] = uintBitsToFloat(Ps[sg][base2 + 0u]);
+        dst.v[1] = uintBitsToFloat(Ps[sg][base2 + 1u]);
+        dst.v[2] = uintBitsToFloat(Ps[sg][base2 + 2u]);
+        dst.v[3] = uintBitsToFloat(Ps[sg][base2 + 3u]);
       }
     }
     return;
@@ -218,14 +223,15 @@ void main() {
   [[unroll]] for (uint d = 0u; d < 8u; ++d) {
     [[unroll]] for (uint r = 0u; r < 8u; ++r) o[d][r] *= inv;
     subgroupBarrier();
-    coopMatStore(o[d], Ps[sg], 0u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(o[d], Ps[sg], 0u, 8u, gl_CooperativeMatrixLayoutColumnMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     if (rr < rows) {
       uint t = tok0 + rr;
       uint dim0 = d * 16u + cc0;
-      vec4 v0 = uintBitsToFloat(Ps[sg][rr * 4u + (lane & 1u) * 2u]);
-      vec4 v1 = uintBitsToFloat(Ps[sg][rr * 4u + (lane & 1u) * 2u + 1u]);
+      uint base2 = rr * 8u + (lane & 1u) * 4u;
+      vec4 v0 = vec4(uintBitsToFloat(Ps[sg][base2 + 0u]), uintBitsToFloat(Ps[sg][base2 + 1u]));
+      vec4 v1 = vec4(uintBitsToFloat(Ps[sg][base2 + 2u]), uintBitsToFloat(Ps[sg][base2 + 3u]));
       if (p.gate != 0u) {
         uint64_t gElem = uint64_t(t) * p.gateStride + p.gateOff + gh * 128u + dim0;
         vec4 g0, g1;

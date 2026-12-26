@@ -1,8 +1,8 @@
 #version 460
 // Prefill GEMM (TN=128, TM=64, KS=64) RDNA3 INT8 WMMA for Meta QAD FQ4-G256.
-// - 256 threads (8 waves), 4x2 subgroup grid: 32 weight rows x 32 tokens (2x2 tiles/wave).
-// - Every 4 KS=64 steps (= 256 cols = 1 FQ4 group), folds INT32 accumulators into FP32 facc[2][2][8]
-//   reusing Wp (9,216 B >= 8 * 1,024 B) -> 14.3 KB total LDS (4 WGs/CU), zero outlier branch.
+// - 256 threads (8 waves), 4x2 subgroup grid: 32 weight rows x 32 tokens (2x2 tiles/wave, 128 VGPRs, 0 spills).
+// - Double-buffered Wp0/Wp1 & Ap0/Ap1 unrolled by 2 (128 cols/iter): 1 barrier per 64K, constant LDS bases.
+// - In-register direct folding every 256 cols (zero LDS staging, zero extra barriers), stall-free gsNext/so prefetch.
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -19,10 +19,12 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const uint TN = 128u, TM = 64u, KS = 64u, KP2 = KS / 8u + 1u;
-shared uvec2 Wp[TN * KP2];  // 9,216 B (also reused for 8 * 128 uvec2 = 8,192 B staging)
-shared uvec2 Ap[TM * KP2];  // 4,608 B
+shared uvec2 Wp0[TN * KP2]; // 9,216 B
+shared uvec2 Wp1[TN * KP2]; // 9,216 B
+shared uvec2 Ap0[TM * KP2]; // 4,608 B
+shared uvec2 Ap1[TM * KP2]; // 4,608 B
 shared float tokScale[TM];  //   256 B
-shared float tokGs[TM];     //   256 B -> 14,336 B total (4 WGs/CU)
+shared float tokGs[TM];     //   256 B -> 28,160 B total (2 WGs/CU = 16 waves/CU)
 
 uint nib_spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
@@ -48,21 +50,13 @@ void main() {
     gx = x0 + (rem % w);
     gy = rem / w;
   }
-  uint n0 = gx * TN;
-  uint t0 = gy * TM;
+  uint n0 = gx * TN, t0 = gy * TM;
   if (t0 >= p.T) return;
   uint nt = min(TM, p.T - t0);
   uint nGroups = p.K >> 8u;
 
-  if (tid < TM) {
-    uint rec = t0 + min(tid, nt - 1u);
-    tokScale[tid] = F32(p.a8 + uint64_t(rec) * A8_REC_STRIDE).v[0];
-  }
-  barrier();
-
   uint sgN = sg & 3u, sgM = sg >> 2u;
-  uint col = lane & 15u;
-  uint halfId = lane >> 4u;
+  uint col = lane & 15u, halfId = lane >> 4u;
 
   coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
   float facc[2][2][8];
@@ -80,40 +74,66 @@ void main() {
   uint64_t abase = p.a8 + uint64_t(t0 + min(lr, nt - 1u)) * A8_REC_STRIDE + A8_CODES + lq * 16u;
   uint64_t gsBase = p.a8 + uint64_t(t0 + min(tid, nt - 1u)) * A8_REC_STRIDE + 16u;
 
-  uint nA = sgN * 32u + col;
-  uint nB = nA + 16u;
-  bool okA = n0 + nA < p.rows;
-  bool okB = n0 + nB < p.rows;
+  uint nA = sgN * 32u + col, nB = nA + 16u;
+  bool okA = n0 + nA < p.rows, okB = n0 + nB < p.rows;
   uint64_t soRowA = p.scaleOff + (uint64_t(p.rowBase) + min(n0 + nA, p.rows - 1u)) * nGroups * 4u;
   uint64_t soRowB = p.scaleOff + (uint64_t(p.rowBase) + min(n0 + nB, p.rows - 1u)) * nGroups * 4u;
 
+  if (tid < TM) {
+    uint rec = t0 + min(tid, nt - 1u);
+    tokScale[tid] = F32(p.a8 + uint64_t(rec) * A8_REC_STRIDE).v[0];
+  }
   uvec4 cw = V4(fqWBase).v[0];
   uvec4 na = V4(abase).v[0];
   uint soWordA = U32(soRowA).v[0];
   uint soWordB = U32(soRowB).v[0];
+  int16_t gsNext = (tid < TM) ? I16(gsBase).v[0] : int16_t(0);
 
-  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
-    uint kn = min(k0 + KS, p.K - KS);
-    bool isEnd = (k0 & 192u) == 192u;
-    barrier();
-    [[unroll]] for (uint g = 0u; g < 4u; ++g)
-      Wp[wr * KP2 + wb * 4u + g] = uvec2(nib_spread(cw[g]), nib_spread_hi(cw[g]));
-    cw = V4(fqWBase + (kn >> 1u)).v[0];
-    Ap[lr * KP2 + lq * 2u + 0u] = na.xy;
-    Ap[lr * KP2 + lq * 2u + 1u] = na.zw;
-    na = V4(abase + kn).v[0];
-    if (isEnd && tid < TM) {
-      tokGs[tid] = float(I16(gsBase).v[k0 >> 8u]);
-    }
-    barrier();
+  [[unroll]] for (uint g = 0u; g < 4u; ++g)
+    Wp0[wr * KP2 + wb * 4u + g] = uvec2(nib_spread(cw[g]), nib_spread_hi(cw[g]));
+  Ap0[lr * KP2 + lq * 2u + 0u] = na.xy;
+  Ap0[lr * KP2 + lq * 2u + 1u] = na.zw;
+  if (tid < TM) tokGs[tid] = float(gsNext);
+  barrier();
+
+  for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
+    uint kn0 = k0 + 64u;
+    cw = V4(fqWBase + (kn0 >> 1u)).v[0];
+    na = V4(abase + kn0).v[0];
 
     [[unroll]] for (uint kk = 0u; kk < KS; kk += 16u) {
       coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-      coopMatLoad(b0, Wp, (sgN * 32u)       * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
-      coopMatLoad(b1, Wp, (sgN * 32u + 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b0, Wp0, (sgN * 32u)       * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b1, Wp0, (sgN * 32u + 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
       [[unroll]] for (uint i = 0u; i < 2u; ++i) {
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-        coopMatLoad(a, Ap, (sgM * 32u + i * 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a, Ap0, (sgM * 32u + i * 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutRowMajor);
+        acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
+        acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
+      }
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; ++g)
+      Wp1[wr * KP2 + wb * 4u + g] = uvec2(nib_spread(cw[g]), nib_spread_hi(cw[g]));
+    Ap1[lr * KP2 + lq * 2u + 0u] = na.xy;
+    Ap1[lr * KP2 + lq * 2u + 1u] = na.zw;
+    if ((k0 & 128u) == 0u && k0 > 0u && tid < TM) tokGs[tid] = float(gsNext);
+    barrier();
+
+    uint kn1 = min(k0 + 128u, p.K - 64u);
+    bool isEnd = (k0 & 128u) != 0u;
+    uint nextGrp = min((k0 >> 8u) + 1u, nGroups - 1u);
+    cw = V4(fqWBase + (kn1 >> 1u)).v[0];
+    na = V4(abase + kn1).v[0];
+    if (isEnd && tid < TM) gsNext = I16(gsBase).v[nextGrp];
+
+    [[unroll]] for (uint kk = 0u; kk < KS; kk += 16u) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+      coopMatLoad(b0, Wp1, (sgN * 32u)       * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b1, Wp1, (sgN * 32u + 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutColumnMajor);
+      [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, Ap1, (sgM * 32u + i * 16u) * KP2 + (kk >> 3u), KP2, gl_CooperativeMatrixLayoutRowMajor);
         acc[0][i] = coopMatMulAdd(a, b0, acc[0][i]);
         acc[1][i] = coopMatMulAdd(a, b1, acc[1][i]);
       }
@@ -122,35 +142,32 @@ void main() {
     if (isEnd) {
       vec2 soA = unpackHalf2x16(soWordA);
       vec2 soB = unpackHalf2x16(soWordB);
-      uint nextGrp = min((k0 >> 8u) + 1u, nGroups - 1u);
       soWordA = U32(soRowA).v[nextGrp];
       soWordB = U32(soRowB).v[nextGrp];
-      barrier();
-      [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-        vec2 so = (j == 0u) ? soA : soB;
-        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-          coopMatStore(acc[j][i], Wp, sg * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
-          subgroupMemoryBarrierShared();
-          subgroupBarrier();
-          acc[j][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-          uint tBase = sgM * 32u + i * 16u + halfId * 8u;
-          [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-            uint e = (halfId * 8u + k) * 16u + col;
-            uvec2 pr = Wp[sg * 128u + (e >> 1u)];
-            int c = int(((e & 1u) == 0u) ? pr.x : pr.y);
-            facc[j][i][k] = fma(fma(tokGs[tBase + k], so.y, float(c)), so.x, facc[j][i][k]);
-          }
-          subgroupBarrier();
+      [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint tBase = sgM * 32u + i * 16u + halfId;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+          float gs = tokGs[tBase + 2u * k];
+          facc[0][i][k] = fma(fma(gs, soA.y, float(acc[0][i][k])), soA.x, facc[0][i][k]);
+          facc[1][i][k] = fma(fma(gs, soB.y, float(acc[1][i][k])), soB.x, facc[1][i][k]);
         }
+        acc[0][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        acc[1][i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
       }
     }
+
+    [[unroll]] for (uint g = 0u; g < 4u; ++g)
+      Wp0[wr * KP2 + wb * 4u + g] = uvec2(nib_spread(cw[g]), nib_spread_hi(cw[g]));
+    Ap0[lr * KP2 + lq * 2u + 0u] = na.xy;
+    Ap0[lr * KP2 + lq * 2u + 1u] = na.zw;
+    barrier();
   }
 
   if (sgM * 32u >= nt) return;
   [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-    uint tBase = sgM * 32u + i * 16u + halfId * 8u;
+    uint tBase = sgM * 32u + i * 16u + halfId;
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-      uint t = tBase + k;
+      uint t = tBase + 2u * k;
       if (t < nt) {
         float sc = tokScale[t];
         float vA = okA ? (facc[0][i][k] * sc) : 0.0;

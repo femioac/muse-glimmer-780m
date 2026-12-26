@@ -156,13 +156,13 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
 | --- | ---: | ---: | ---: |
 | 离线转换耗时 | ~20+ min | **16.1 s** | ~75× 更快 |
 | 产物总大小（Target + DFlash-2） | 17.35 GiB | **14.91 GiB** | **-2.44 GiB** |
-| GPU 常驻显存（Target + DFlash-2） | 16.95 GiB | **15.11 GiB** | **-1.84 GiB** |
+| GPU 常驻显存（Target + DFlash-2） | 16.95 GiB | **14.92 GiB**（P3 为 `15.11 GiB`） | **-2.03 GiB** |
 | Global KV 每行 / 每 token 显存 | `136 B` / `7072 B`（100K ≈ 675 MiB） | **`80 B` / `4160 B`（100K ≈ 397 MiB）** | **-41.2%** |
 | PPL（12×512 = 3072 scored tok） | 4.7826 | **4.7867**（Q8 为 4.7862） | +0.08%（持平） |
 | `--check-decode`（174 tok 真实 prompt） | — | **`KL=1.644e-06`，argmax 100%** | — |
-| 5001-token Prefill | 188.7 tok/s | **174.0 tok/s** | -7.8% |
+| 5001-token Prefill | 188.7 tok/s | **209.8 tok/s**（热机持续 `199.6 tok/s`，P3 为 `174.0 tok/s`） | **+11.2%** |
 | 单 token 解码（5K ctx，含 DFlash-2 ctx） | 172.5 ms (5.80 tok/s) | **168.7 ms (5.93 tok/s)** | **-3.8 ms** |
-| `T=16` Verify GPU 耗时 | 216.81 ms | **195.90 ms** | **-20.9 ms (-9.6%)** |
+| `T=16` Verify GPU 耗时 | 216.81 ms | **191.9 ms**（P3 为 `195.9 ms`） | **-24.9 ms (-11.5%)** |
 | DFlash-2 Draft 耗时（共享 `lm_head`） | 42.98 ms（`df.head` 15.88 ms） | **33.55 ms**（`df.head` **8.70 ms**, `df.sel` **0.80 ms**） | **-9.4 ms (-21.9%)** |
 | `--check-mtp`（174 tok 代码 prompt） | `step1=96.2%`，`avg=10.77` | **`step1=96.2%`，`avg=10.38`** | 接受率持平，draft 快 22% |
 | 端到端 LRU 代码（256 tok，`T=1.0`） | 15.61 tok/s（`268.9 ms/rnd`, `4.20/rnd`） | **20.17 tok/s（`239.4 ms/rnd`, `4.83/rnd`）** | **+29.2%（单轮 -29.5 ms）** |
@@ -215,6 +215,29 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
 
 - **选型建议**：默认 `ENGINE_KV_Q4=1` 兼顾 100% 深距召回、更低单轮耗时与 -41.2% Global KV 显存（尤其适合同时常驻 ViT-G/14 或 64K–100K+ 上下文）；若 16K–32K 代码任务希望换取这 `~1.15%` 长上下文 PPL 与略高 `spec/rnd`（仅多占 ~90–280 MiB），可直接运行 `ENGINE_KV_Q4=0 ENGINE_KV_Q8=1 ./scripts/serve-muse-int4.sh`。
 
+### 5.8 已完成的 P7（Prefill 深度提速、Verify 寄存器直折与 SWA 环覆盖修复）
+
+基于 Radeon 780M 实测硬件算力屋顶（纯寄存器微基准：INT8 WMMA **`15.09 TOPS`** @ ~2456 MHz vs FP16 WMMA **`13.42 TOPS`** @ ~2184 MHz，因 APU 功耗墙下 INT8 WMMA 维持更高频率），对路线图方案 A / B / C / D 逐项完成实现与同机实测择优：
+
+- **方案 A 落地（优胜，零精度损失）**：
+  - `src/shaders/gemm_fq4_m64.comp`：采用 RDNA3 wave32 `coopmat` 寄存器直折（彻底消除每 256 列的 LDS `coopMatStore` 与 8 次 `subgroupBarrier`）、`Wp0/Wp1` + `Ap0/Ap1` 双缓冲 2× 展开（每 64K 仅 1 次 `barrier()` 且 LDS 基址编译期常量化），并将 `gsNext` 与 `soWordA/B` 全局预取移至 `barrier()` 之后与 WMMA 完全重叠；单核吞吐从 `9.4 TOPS` 拉升至 **`12.1–12.2 TOPS`**（实测 `mlp.gu` `12.20`、`mlp.dn` `12.16`、`attn.in` `12.07`、`attn.out` `11.51 TOPS`，达硬件屋顶 ~81%，FP32 参考 `relL2 = 1.0e-7`）。
+  - 实测对比 8-wave `128×128`（Pre-Sched `181 VGPRs` 跌至 4 waves/SIMD、`9.97 TOPS`）、`KS=128`（`132 VGPRs` 跌至 4 waves/SIMD、`9.45 TOPS`）与 16-wave `128×128`（`10.39 TOPS`），均不如 8-wave 双缓冲 `128×64`（`128 VGPRs` 满 8 waves/SIMD），按实测择优保留。
+  - 同步将 `src/shaders/gemm_fq4_m16.comp` 与 `src/shaders/gemm_fq4_m16_k256.comp` 升级为寄存器直折 + `gsNext` 预取（`m16` 省去 4.3 KB `Ctmp` LDS），`T=16` Verify GPU 耗时从 `195.9 ms` 降至 **`191.9 ms`**（32K 端到端单轮 `261.3 → 253.5 ms/rnd`）。
+- **方案 B 实测评估（择优舍弃）**：实测纯 Vulkan `W4A16` FP16 WMMA `128×128`（免 `quant_fq4`）在 4 个形状均仅 `9.74–11.19 TOPS`（受 FP16 WMMA 功耗墙屋顶 `13.42 TOPS` 限制），全形状落后于含 `quant_fq4` 的双缓冲 INT8 WMMA（`11.5–12.2 TOPS`），且无需承担 QAD 激活分布偏移风险，故不切换。
+- **方案 D 落地与重大 SWA 正确性修复**（`src/muse.cpp`、`src/shaders/muse_attn_fa_h16.comp`）：
+  - **修复 `MuseSwaCap` 块内 SWA 环形覆盖缺陷**：原 `MuseSwaCap = 2048 + 16 = 2064` 在 `pos >= 2048` 执行 `chunk=1024` Prefill 时，`muse_attn_prep` 会提前覆写块内前段 token 尚需读取的 SWA-2048 槽位；扩至 `MuseSwaCap = 2048 + 1024 = 3072`（`117.0 MiB`）后，`chunk=256` 与 `chunk=1024` 在 5K 序列上输出完全一致，**8K 长上下文 PPL 从 `6.5492` 大幅改善至 `4.7221`（`-27.9%`）**。
+  - **修复 `part` 显存过分配 + 双缓冲异步 CPU 嵌入重叠 + `layersPerSubmit=4`**：`batch_` 的 split-K `part` 缓冲仅在 `T <= 64` 使用，按上限 `64` 分配直接省下 **250 MiB** 显存（Target+DFlash-2 常驻显存净降至 **`14.92 GiB`**）；`io_` 分配双槽位并以 `std::async` 重叠下一 chunk 的 CPU `embed_token + rmsnorm` 与当前 GPU 计算。
+  - **`muse_attn_fa_h16.comp` LDS 压缩至 `29.2 KB`**（`Ps` 改用 `uvec2` 5-stride 降破 32 KB 门槛解锁 2 WGs/CU = 32 waves/CU），在 `pos0 >= 16384` 的长上下文 Prefill 启用 16-wave 合并 KV 读取（实测 `BN=64` 因 `160 VGPRs` 占空比减半慢 ~11% 已舍弃）。
+- **方案 C 状态（待环境支持）**：当前主机未安装 `clang` / ROCm (`libhsa-runtime64`)，纯 Vulkan 不开放 `v_wmma_i32_16x16x16_iu4`；后续若部署 ROCm/HSA 工具链，可基于仓库现有 `hip/a4.hip` + `WITH_HSA=1` 基础设施继续对 FFN 探索 `W4A4`（目标 `~310–360 tok/s`）。
+
+| P7 实测对比（Radeon 780M，`FQ4 + Global KV Q4`） | P6 基线 | P7 优化后 | 变化 |
+| --- | ---: | ---: | ---: |
+| 5K Prefill（`5001 tok`，纯文本） | 174.0 tok/s（`28.74 s`） | **209.8 tok/s**（`23.84 s`；热机连续 `199.6 tok/s`） | **+20.6%** |
+| 16K NIAH Prefill（`16,322 tok`，含 DFlash-2） | 170.0 tok/s（`15.40 GiB`） | **190.5 tok/s**（PASS，`15.30 GiB`） | **+12.1%**，VRAM `-102 MiB` |
+| 32K NIAH Prefill（`32,697 tok`，含 DFlash-2） | 166.3 tok/s（`261.3 ms/rnd`，`15.46 GiB`） | **185.1 tok/s**（PASS，`253.5 ms/rnd`，`15.36 GiB`） | **+11.3%**，`-7.8 ms/rnd` |
+| 8K 长上下文 PPL（`pos 4096..8191`，4096 tok） | 6.5492（旧 SWA 环覆盖） | **4.7221** | **-1.8271（-27.9%）** |
+| 单测与回归 | `test-grammar` + `178/178` | **`test-grammar` OK + `178/178` OK** | 全绿 |
+
 ---
 
 ## 6. 全链路已闭环能力清单
@@ -224,3 +247,11 @@ ENGINE_KV_Q4=1 ./build/engine --model models/muse-glimmer/Muse-Glimmer-1.5-30B-F
 - 原生 Meta INT4/INT8 50 层 ViT-G/14 视觉编码器 + `/v1/chat/completions` & `/v1/responses` 多模态输入与图像哈希前缀缓存（总常驻显存 `16.63 GiB`）；
 - Muse `<atem:function_calls>` 工具调用语法约束解码（无缝支持 DFlash-2 投机验证）与 Codex 推理档位/命名空间工具适配；
 - C++ / Python 自动化单测（`make test-grammar`、`unittest` 178/178）与长上下文 NIAH / PPL 回归脚本（`bench/bench_muse_longctx.py`）。
+
+---
+
+## 7. 后续可选方向（HSA 原生 `INT4 WMMA`）
+
+纯 Vulkan 路径下 `gemm_fq4_m64` 已达 `12.1–12.2 TOPS`（约 81% INT8 WMMA 硬件屋顶 `15.09 TOPS`），P7 方案 A / B / D 已全部完成评估与择优落地。若未来主机部署 ROCm / `clang` + `libhsa-runtime64` 工具链，可继续推进原方案 C：
+
+- **HSA 原生 `INT4 WMMA`（`v_wmma_i32_16x16x16_iu4`，预期 `~310–360 tok/s`）**：复用仓库 `hip/a4.hip` + `WITH_HSA=1` 基础设施，仅对占 Muse 30B Prefill 总算力 ~76% 的 FFN（`gate_up` + `down`）启用 `W4A4`（在线块量化 / 可选 Hadamard 旋转），Attention `qkvg`/`o` 保持 `W4A8`，以 8K PPL 增幅 `< 1%` 且 32K NIAH 100% 为门禁并通过环境变量开关可选启用。

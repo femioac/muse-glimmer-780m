@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 #include <string>
 
@@ -37,9 +38,10 @@ constexpr uint32_t Rec6k = 7168;
 constexpr uint32_t Rec20k = 20480;
 constexpr uint32_t AttnChunk = 128;
 constexpr uint32_t MuseMaxVerify = 16;
-// SWA ring capacity = 2048 + 16 so partial rollback of up to 15 rejected verify tokens
-// never overwrites any entry inside the next committed token's SWA-2048 window (0 ms rollback!).
-constexpr uint32_t MuseSwaCap = 2048u + MuseMaxVerify;
+// SWA ring capacity = 2048 + 1024 so a full 1024-token prefill chunk (and up to 15 rejected
+// verify tokens) never overwrites any entry still needed inside the SWA-2048 window (0 ms rollback!).
+constexpr uint32_t MuseMaxChunk = 1024u;
+constexpr uint32_t MuseSwaCap = 2048u + MuseMaxChunk;
 
 uint32_t muse_a8_stride(uint32_t K) {
   if (K == 4096u) return Rec4k;
@@ -63,8 +65,10 @@ void Model::muse_init(const std::filesystem::path &spv) {
   if (!gpu_.info().cooperativeMatrix)
     throw sq::Error("muse_init: RDNA3 cooperative matrix support required");
 
-  // Cap prefill chunk to 1024 to keep scratch compact (~160 MiB) while filling 8 TM=128 tiles.
-  if (opt_.chunk > 1024u) opt_.chunk = 1024u;
+  // Cap prefill chunk to MuseMaxChunk (1024) so SWA ring capacity (2048 + 1024) is never overwritten
+  // mid-chunk while keeping scratch compact (~180 MiB) and peak GEMM throughput.
+  if (opt_.chunk > MuseMaxChunk) opt_.chunk = MuseMaxChunk;
+  if (opt_.layersPerSubmit == 2u) opt_.layersPerSubmit = 4u;
 
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -237,7 +241,8 @@ void Model::muse_init(const std::filesystem::path &spv) {
   uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MuseMaxVerify : 1u) * c.vocab * 4ull;
   ioLogitsOff_ = H * 4ull + 256ull;
   ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4ull + 4095ull) & ~4095ull;
-  io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4ull, "muse io");
+  // Two host embed slots so CPU embed_token+rmsnorm of chunk c+1 overlaps GPU prefill of chunk c.
+  io_ = gpu_.alloc_host(ioEmbedOff_ + 2ull * uint64_t(opt_.chunk) * H * 4ull, "muse io");
 
   auto emb = ck_.weight("token_embd");
   embed_ = ck_.tensor(emb.core).data;
@@ -327,7 +332,8 @@ void Model::muse_alloc_batch() {
   breg("attn_o", B * c.heads * c.headDim * 2ull);
   breg("gu", B * 2ull * F * 2ull); // FP16
   breg("tmp", B * H * 2ull);       // FP16
-  breg("part", 16ull * B * c.heads * 130ull * 4ull);
+  // Split-K partials are only dispatched when T <= 64 (splits <= 16): cap at 64 tokens (16.25 MiB).
+  breg("part", 16ull * 64ull * c.heads * 130ull * 4ull);
   batch_ = gpu_.alloc(at, "muse batch");
 }
 
@@ -470,8 +476,9 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
       splits = std::min<uint32_t>(16u, std::max<uint32_t>(2u, nkb / 4u));
       kbPer = (nkb + splits - 1u) / splits;
     }
-    // For Global layers exceeding L2 (>= 8K ctx) at verify/small-T, use 16-wave merged-group FA (reads KV once).
-    const bool useH16 = (!isSwa && pos0 >= 8192u && T <= 64u) && !std::getenv("ENGINE_NO_FA16");
+    // Use 16-wave merged-group FA (29.2 KB LDS = 2 WGs/CU, reads Global KV once) for verify/small-T >= 8K
+    // and for long-context prefill >= 16K where Global KV exceeds L2 cache.
+    const bool useH16 = (!isSwa && ((pos0 >= 8192u && T <= 64u) || pos0 >= 16384u)) && !std::getenv("ENGINE_NO_FA16");
     const uint32_t gy = useH16 ? c.kvHeads : (c.kvHeads * 2u);
     const std::string faPref = useH16 ? "muse_fa16" : "muse_fa";
     if (splits > 1u) {
@@ -623,12 +630,11 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<Ima
   const uint32_t dflashKeepStart = (dflash2_ && total > dflashSwa) ? (total - dflashSwa) : 0u;
   timing_.clear();
 
-  for (uint32_t off = 0u; off < total; off += opt_.chunk) {
-    const uint32_t Tn = std::min(opt_.chunk, total - off);
-    const bool lastChunk = (off + Tn == total);
-    float *hEmb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_);
-    for (uint32_t t = 0; t < Tn; ++t) {
-      const uint32_t absIdx = off + t;
+  const uint64_t slotBytes = uint64_t(opt_.chunk) * H * 4ull;
+  auto prepChunk = [&](uint32_t cOff, uint32_t cTn, uint32_t slot) {
+    float *hEmb = reinterpret_cast<float *>(static_cast<uint8_t *>(io_.map) + ioEmbedOff_ + slot * slotBytes);
+    for (uint32_t t = 0; t < cTn; ++t) {
+      const uint32_t absIdx = cOff + t;
       float *dst = hEmb + uint64_t(t) * H;
       bool usedVis = false;
       if (hasImages) {
@@ -648,6 +654,23 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<Ima
         embed_token(ids[absIdx], dst);
       rmsnorm_cpu_inplace(dst, H, c.eps);
     }
+  };
+
+  uint32_t curSlot = 0u;
+  std::future<void> nextPrep;
+  prepChunk(0u, std::min(opt_.chunk, total), 0u);
+
+  for (uint32_t off = 0u; off < total; off += opt_.chunk) {
+    if (off > 0u) nextPrep.get();
+    const uint32_t Tn = std::min(opt_.chunk, total - off);
+    const bool lastChunk = (off + Tn == total);
+    const uint64_t curEmbedOff = ioEmbedOff_ + curSlot * slotBytes;
+    if (!lastChunk) {
+      const uint32_t nextOff = off + Tn;
+      const uint32_t nextTn = std::min(opt_.chunk, total - nextOff);
+      const uint32_t nextSlot = curSlot ^ 1u;
+      nextPrep = std::async(std::launch::async, prepChunk, nextOff, nextTn, nextSlot);
+    }
 
     const bool needDflash = dflash2_ && (off + Tn > dflashKeepStart);
     const uint64_t tapBase = needDflash ? dflash2_->prefill_taps_addr() : 0ull;
@@ -659,7 +682,7 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<Ima
       gpu_.begin();
       stamp("start");
       if (l0 == 0u) {
-        gpu_.copy(io_, ioEmbedOff_, batch_, boff_["x"], uint64_t(Tn) * H * 4ull);
+        gpu_.copy(io_, curEmbedOff, batch_, boff_["x"], uint64_t(Tn) * H * 4ull);
         gpu_.barrier();
       }
       for (uint32_t i = l0; i < l1; ++i)
@@ -672,6 +695,7 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<Ima
       }
       emit_prefill_progress(off, Tn, total, l1, c.layers);
     }
+    curSlot ^= 1u;
 
     if (needDflash) {
       const uint32_t skip = (off < dflashKeepStart) ? (dflashKeepStart - off) : 0u;

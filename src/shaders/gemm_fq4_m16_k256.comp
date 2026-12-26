@@ -1,8 +1,8 @@
 #version 460
 // Narrow-M (TM=16, TN=32, KS=256) RDNA3 INT8 WMMA GEMM for Meta QAD FQ4-G256 (K=4096 attn.out).
 // - 128 threads (4 waves: 2 row-tiles x 2 K-halves). 8 lanes load 128B (1 full FQ4 group)/row.
-// - Each K-iteration = 1 exact FQ4 group: sgK=0 folds (c0 + gs*offset)*scale, sgK=1 folds c1*scale
-//   with zero cross-wave barriers in the K loop; combined once at the end.
+// - In-register direct folding every group (zero coopMatStore/subgroupBarrier in K-loop);
+//   sgK=1 reduces into sgK=0 once at the end via compact Ctmp (2 * 256 = 2 KB).
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -19,11 +19,11 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 const uint TN = 32u, TM = 16u, KS = 256u, KP2 = KS / 8u + 1u;
-shared uvec2 Wp[TN * KP2];  // 8,448 B
-shared uvec2 Ap[TM * KP2];  // 4,224 B
-shared int Ctmp[4u * 256u]; // 4,096 B
-shared float tokScale[TM];  //    64 B
-shared float tokGs[TM];     //    64 B -> 16,896 B total
+shared uvec2 Wp[TN * KP2]; // 8,448 B
+shared uvec2 Ap[TM * KP2]; // 4,224 B
+shared float Ctmp[2u * 256u]; // 2,048 B (final sgK=1 -> sgK=0 reduction only)
+shared float tokScale[TM]; //    64 B
+shared float tokGs[TM];    //    64 B -> 14,848 B total
 
 uint nib_spread(uint two) {
   uint x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
@@ -46,10 +46,9 @@ void main() {
     uint rec = t0 + min(tid, nt - 1u);
     tokScale[tid] = F32(p.a8 + uint64_t(rec) * A8_REC_STRIDE).v[0];
   }
-  barrier();
 
-  float facc0 = 0.0, facc1 = 0.0, facc2 = 0.0, facc3 = 0.0;
-  float facc4 = 0.0, facc5 = 0.0, facc6 = 0.0, facc7 = 0.0;
+  float facc[8];
+  [[unroll]] for (uint k = 0u; k < 8u; ++k) facc[k] = 0.0;
 
   uint wr0 = tid >> 3u, wb = tid & 7u;
   uint wr1 = wr0 + 16u;
@@ -72,25 +71,31 @@ void main() {
 
   uvec4 cw0 = V4(fqW0).v[0];
   uvec4 cw1 = V4(fqW1).v[0];
+  uvec4 na0 = V4(abase).v[0];
+  uvec4 na1 = V4(abase + 128u).v[0];
+  uint soWord = U32(soRow).v[0];
+  int16_t gsNext = (tid < TM) ? I16(gsBase).v[0] : int16_t(0);
 
   for (uint k0 = 0u; k0 < p.K; k0 += KS) {
     uint kn = min(k0 + KS, p.K - KS);
-    uvec4 na0 = V4(abase + k0).v[0];
-    uvec4 na1 = V4(abase + k0 + 128u).v[0];
-
-    barrier();
+    uint nextGrp = min((k0 >> 8u) + 1u, nGroups - 1u);
+    if (k0 > 0u) barrier();
     [[unroll]] for (uint g = 0u; g < 4u; ++g)
       Wp[wr0 * KP2 + wb * 4u + g] = uvec2(nib_spread(cw0[g]), nib_spread_hi(cw0[g]));
-    cw0 = V4(fqW0 + (kn >> 1u)).v[0];
     [[unroll]] for (uint g = 0u; g < 4u; ++g)
       Wp[wr1 * KP2 + wb * 4u + g] = uvec2(nib_spread(cw1[g]), nib_spread_hi(cw1[g]));
-    cw1 = V4(fqW1 + (kn >> 1u)).v[0];
     Ap[ar * KP2 + aq * 2u +  0u] = na0.xy;
     Ap[ar * KP2 + aq * 2u +  1u] = na0.zw;
     Ap[ar * KP2 + aq * 2u + 16u] = na1.xy;
     Ap[ar * KP2 + aq * 2u + 17u] = na1.zw;
-    if (tid < TM) tokGs[tid] = float(I16(gsBase).v[k0 >> 8u]);
+    if (tid < TM) tokGs[tid] = float(gsNext);
     barrier();
+
+    cw0 = V4(fqW0 + (kn >> 1u)).v[0];
+    cw1 = V4(fqW1 + (kn >> 1u)).v[0];
+    na0 = V4(abase + kn).v[0];
+    na1 = V4(abase + kn + 128u).v[0];
+    if (tid < TM) gsNext = I16(gsBase).v[nextGrp];
 
     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accG =
         coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
@@ -103,55 +108,28 @@ void main() {
       accG = coopMatMulAdd(a, b, accG);
     }
 
-    vec2 so = unpackHalf2x16(U32(soRow).v[k0 >> 8u]);
-    coopMatStore(accG, Ctmp, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    uint tBase = halfId * 8u;
-    uint cBase = sg * 256u + tBase * 16u + col;
+    vec2 so = unpackHalf2x16(soWord);
+    soWord = U32(soRow).v[nextGrp];
     if (sgK == 0u) {
-      facc0 = fma(fma(tokGs[tBase + 0u], so.y, float(Ctmp[cBase +   0u])), so.x, facc0);
-      facc1 = fma(fma(tokGs[tBase + 1u], so.y, float(Ctmp[cBase +  16u])), so.x, facc1);
-      facc2 = fma(fma(tokGs[tBase + 2u], so.y, float(Ctmp[cBase +  32u])), so.x, facc2);
-      facc3 = fma(fma(tokGs[tBase + 3u], so.y, float(Ctmp[cBase +  48u])), so.x, facc3);
-      facc4 = fma(fma(tokGs[tBase + 4u], so.y, float(Ctmp[cBase +  64u])), so.x, facc4);
-      facc5 = fma(fma(tokGs[tBase + 5u], so.y, float(Ctmp[cBase +  80u])), so.x, facc5);
-      facc6 = fma(fma(tokGs[tBase + 6u], so.y, float(Ctmp[cBase +  96u])), so.x, facc6);
-      facc7 = fma(fma(tokGs[tBase + 7u], so.y, float(Ctmp[cBase + 112u])), so.x, facc7);
+      [[unroll]] for (uint k = 0u; k < 8u; ++k)
+        facc[k] = fma(fma(tokGs[2u * k + halfId], so.y, float(accG[k])), so.x, facc[k]);
     } else {
-      facc0 = fma(float(Ctmp[cBase +   0u]), so.x, facc0);
-      facc1 = fma(float(Ctmp[cBase +  16u]), so.x, facc1);
-      facc2 = fma(float(Ctmp[cBase +  32u]), so.x, facc2);
-      facc3 = fma(float(Ctmp[cBase +  48u]), so.x, facc3);
-      facc4 = fma(float(Ctmp[cBase +  64u]), so.x, facc4);
-      facc5 = fma(float(Ctmp[cBase +  80u]), so.x, facc5);
-      facc6 = fma(float(Ctmp[cBase +  96u]), so.x, facc6);
-      facc7 = fma(float(Ctmp[cBase + 112u]), so.x, facc7);
+      [[unroll]] for (uint k = 0u; k < 8u; ++k)
+        facc[k] = fma(float(accG[k]), so.x, facc[k]);
     }
   }
 
-  uint tBase = halfId * 8u;
   if (sgK == 1u) {
-    uint dst = sg * 256u + tBase * 16u + col;
-    Ctmp[dst +   0u] = floatBitsToInt(facc0);
-    Ctmp[dst +  16u] = floatBitsToInt(facc1);
-    Ctmp[dst +  32u] = floatBitsToInt(facc2);
-    Ctmp[dst +  48u] = floatBitsToInt(facc3);
-    Ctmp[dst +  64u] = floatBitsToInt(facc4);
-    Ctmp[dst +  80u] = floatBitsToInt(facc5);
-    Ctmp[dst +  96u] = floatBitsToInt(facc6);
-    Ctmp[dst + 112u] = floatBitsToInt(facc7);
+    [[unroll]] for (uint k = 0u; k < 8u; ++k)
+      Ctmp[sgRow * 256u + (2u * k + halfId) * 16u + col] = facc[k];
   }
   barrier();
   if (sgK != 0u) return;
 
-  uint src = (sgRow * 2u + 1u) * 256u + tBase * 16u + col;
   [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-    uint t = tBase + k;
+    uint t = 2u * k + halfId;
     if (t < nt) {
-      float fk = (k == 0u) ? facc0 : (k == 1u) ? facc1 : (k == 2u) ? facc2 : (k == 3u) ? facc3 :
-                 (k == 4u) ? facc4 : (k == 5u) ? facc5 : (k == 6u) ? facc6 : facc7;
-      fk += intBitsToFloat(Ctmp[src + k * 16u]);
+      float fk = facc[k] + Ctmp[sgRow * 256u + t * 16u + col];
       float vA = okA ? (fk * tokScale[t]) : 0.0;
       if (OUT_FP16 == 0u) {
         if (okA) F32(p.y + (uint64_t(t0 + t) * p.ldy + p.yCol + n0 + nA) * 4u).v[0] = vA;
