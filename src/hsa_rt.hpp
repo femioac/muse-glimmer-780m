@@ -40,11 +40,20 @@ public:
   void free(void *p);
   void copy(void *dst, const void *src, std::size_t bytes); // any direction, blocking
 
+  struct DispatchItem {
+    const Kernel *k;
+    const void *args;
+    std::size_t argBytes;
+    uint32_t gx, gy, gz, threads;
+  };
+
   // Dispatch grid (gx, gy, gz) of workgroups of `threads` work-items with the
   // kernarg block `args` (size `argBytes`); blocks until complete. Returns
   // the GPU execution time in seconds (from the completion signal timestamps).
   double dispatch(const Kernel &k, const void *args, std::size_t argBytes, uint32_t gx,
                   uint32_t gy, uint32_t gz, uint32_t threads);
+  // Queue up to 16 barrier-serialized dispatches with a single doorbell ring and single host wait.
+  double dispatch_batch(const DispatchItem *items, std::size_t count);
 
   // Import a dma-buf (e.g. exported Vulkan memory) into the GPU address space.
   void *import_dmabuf(int fd, std::size_t *bytes);

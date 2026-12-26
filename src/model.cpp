@@ -273,6 +273,20 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+#ifdef WITH_HSA
+  if (hsa_) {
+    for (uint8_t *p : arenaHsa_)
+      hsa_->unimport(p);
+    arenaHsa_.clear();
+    if (batchHsa_) {
+      hsa_->unimport(batchHsa_);
+      batchHsa_ = nullptr;
+    }
+    for (auto &[n, p] : scaleMapHsa_)
+      hsa_->free(p);
+    scaleMapHsa_.clear();
+  }
+#endif
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);

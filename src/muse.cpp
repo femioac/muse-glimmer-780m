@@ -10,6 +10,9 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#ifdef WITH_HSA
+#include <unistd.h>
+#endif
 
 namespace eng {
 
@@ -150,6 +153,35 @@ void Model::muse_init(const std::filesystem::path &spv) {
   pipe_["muse_softcap"] = mk("muse_softcap", sizeof(SoftcapPush));
   pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
 
+#ifdef WITH_HSA
+  if (const char *w4 = std::getenv("ENGINE_MUSE_W4A4"); w4 && w4[0] && w4[0] != '0') {
+    if (ck_.weight("blk.0.ffn_gate_up").codec != sq::Codec::FQ4)
+      throw sq::Error("ENGINE_MUSE_W4A4 requires Meta QAD FQ4-G256 weights");
+    uint32_t g = uint32_t(std::strtoul(w4, nullptr, 10));
+    museW4A4Group_ = (g == 32u || g == 64u || g == 128u || g == 256u) ? g : 32u;
+    museW4A4DnGroup_ = museW4A4Group_;
+    museW4A4Lo_ = 1u;
+    museW4A4Hi_ = (c.layers >= 2u) ? (c.layers - 2u) : (c.layers - 1u);
+    if (const char *dn = std::getenv("ENGINE_MUSE_W4A4_DN"); dn && *dn) {
+      uint32_t gd = uint32_t(std::strtoul(dn, nullptr, 10));
+      museW4A4DnGroup_ = (gd == 0u || gd == 32u || gd == 64u || gd == 128u || gd == 256u) ? gd : museW4A4Group_;
+    }
+    if (const char *cl = std::getenv("ENGINE_MUSE_W4A4_CLIP"); cl && *cl) {
+      float cv = std::strtof(cl, nullptr);
+      museW4A4Clip_ = (cv <= 0.0f) ? 0.0f : std::max(0.1f, std::min(1.0f, cv));
+    }
+    if (const char *mt = std::getenv("ENGINE_MUSE_W4A4_MIN_T"); mt && *mt)
+      museW4A4MinT_ = std::max(17u, uint32_t(std::strtoul(mt, nullptr, 10)));
+    if (const char *lr = std::getenv("ENGINE_MUSE_W4A4_LAYERS"); lr && *lr) {
+      unsigned lo = 0, hi = c.layers - 1u;
+      if (std::sscanf(lr, "%u-%u", &lo, &hi) >= 1) {
+        museW4A4Lo_ = lo;
+        museW4A4Hi_ = hi;
+      }
+    }
+  }
+#endif
+
   muse_upload_weights();
 
   // Count SWA vs Global layers
@@ -223,6 +255,10 @@ void Model::muse_init(const std::filesystem::path &spv) {
   scratch_ = gpu_.alloc(at, "muse scratch");
 
   muse_alloc_batch();
+#ifdef WITH_HSA
+  if (museW4A4Group_)
+    muse_init_w4a4(spv);
+#endif
 
   // Optional DFlash-2 drafter
   if (!opt_.draft.empty()) {
@@ -304,7 +340,14 @@ void Model::muse_upload_weights() {
     weights_[n] = {a, used[a], ck_.tensor_size(n)};
     used[a] += sz;
   }
-  for (uint64_t bytes : used) arenas_.push_back(gpu_.alloc(bytes, "muse weights"));
+  for (uint64_t bytes : used) {
+#ifdef WITH_HSA
+    arenas_.push_back(museW4A4Group_ ? gpu_.alloc_exportable(bytes, "muse weights")
+                                     : gpu_.alloc(bytes, "muse weights"));
+#else
+    arenas_.push_back(gpu_.alloc(bytes, "muse weights"));
+#endif
+  }
   for (const auto &n : names) {
     auto b = ck_.tensor(n);
     const auto &pl = weights_[n];
@@ -334,8 +377,100 @@ void Model::muse_alloc_batch() {
   breg("tmp", B * H * 2ull);       // FP16
   // Split-K partials are only dispatched when T <= 64 (splits <= 16): cap at 64 tokens (16.25 MiB).
   breg("part", 16ull * 64ull * c.heads * 130ull * 4ull);
+#ifdef WITH_HSA
+  batch_ = museW4A4Group_ ? gpu_.alloc_exportable(at, "muse batch") : gpu_.alloc(at, "muse batch");
+#else
   batch_ = gpu_.alloc(at, "muse batch");
+#endif
 }
+
+#ifdef WITH_HSA
+void Model::muse_init_w4a4(const std::filesystem::path &spv) {
+  hsa_ = std::make_unique<hrt::Runtime>();
+  auto dir = opt_.hipDir.empty() ? (spv.parent_path() / "hip") : opt_.hipDir;
+  hsa_->load(dir / "fq4_w4a4.hsaco");
+  for (auto &a : arenas_) {
+    int fd = gpu_.export_fd(a);
+    std::size_t n = 0;
+    arenaHsa_.push_back(static_cast<uint8_t *>(hsa_->import_dmabuf(fd, &n)));
+    ::close(fd);
+  }
+  {
+    int fd = gpu_.export_fd(batch_);
+    std::size_t n = 0;
+    batchHsa_ = static_cast<uint8_t *>(hsa_->import_dmabuf(fd, &n));
+    ::close(fd);
+  }
+  if (opt_.verbose)
+    std::fprintf(stderr, "muse w4a4: %s, G_gu=%u G_dn=%u clip=%.3f minT=%u layers=%u..%u (%zu arenas)\n",
+                 hsa_->name().c_str(), museW4A4Group_, museW4A4DnGroup_, museW4A4Clip_, museW4A4MinT_,
+                 museW4A4Lo_, std::min(museW4A4Hi_, ck_.config().layers - 1u), arenaHsa_.size());
+}
+
+void Model::muse_ffn_w4a4(uint32_t i, uint32_t T) {
+  struct QuantA4Args {
+    const void *x; void *codes; float *sa; float *gw;
+    uint32_t K, xStride, swiglu, gAct; float clip;
+  };
+  struct GemmW4A4Args {
+    const void *w; const uint32_t *scaleOff; const void *a; const float *sa; const float *gw; void *y;
+    uint32_t N, K, T, ldy; uint32_t nWgX, nWgY;
+  };
+  const std::string p = "blk." + std::to_string(i) + ".";
+  const auto &wGu = ck_.weight(p + "ffn_gate_up");
+  const auto &wDn = ck_.weight(p + "ffn_down");
+  const uint32_t H = uint32_t(wGu.k), Ngu = uint32_t(wGu.n), F = uint32_t(wDn.k);
+  const uint32_t gGuAct = museW4A4Group_;
+  const uint32_t gDnAct = museW4A4DnGroup_;
+  auto qKernel = [&](uint32_t g, bool swiglu) -> const hrt::Kernel & {
+    std::string k = (g == 32u && museW4A4Clip_ >= 0.999f) ? "quant_a4_g32m" : ("quant_a4_g" + std::to_string(g));
+    if (swiglu) k += "_swiglu";
+    return hsa_->kernel(k);
+  };
+  auto gKernel = [&](uint32_t g) -> const hrt::Kernel & {
+    if (g == 32u && museW4A4Clip_ >= 0.999f) return hsa_->kernel("gemm_fq4_w4a4_g32m_f16");
+    if (g == 128u) return hsa_->kernel("gemm_fq4_w4a4_k128_g128_f16");
+    return hsa_->kernel("gemm_fq4_w4a4_g" + std::to_string(g) + "_f16");
+  };
+
+  // Reuse batch_.a8 (20 MiB) for W4A4 scratch (max 13.1 MiB for T=1024, K=19968, G=32)
+  uint8_t *aBase = bh("a8");
+  auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+  const uint32_t minG = gDnAct ? std::min(gGuAct, gDnAct) : gGuAct;
+  const uint64_t maxCodes = align256(uint64_t(T) * (F / 2u));
+  const uint64_t maxSa = align256(uint64_t(T) * (F / minG) * 4ull);
+  uint8_t *aCodes = aBase;
+  float *aSa = reinterpret_cast<float *>(aBase + maxCodes);
+  float *aGw = reinterpret_cast<float *>(aBase + maxCodes + maxSa);
+
+  QuantA4Args qGu{bh("xn"), aCodes, aSa, aGw, H, H, 0u, gGuAct, museW4A4Clip_};
+  GemmW4A4Args gGu{hsa(wGu.core), reinterpret_cast<const uint32_t *>(hsa(wGu.outputScale)),
+                   aCodes, aSa, aGw, bh("gu"), Ngu, H, T, Ngu, (Ngu + 127u) / 128u, (T + 63u) / 64u};
+  QuantA4Args qDn{bh("gu"), aCodes, aSa, aGw, F, 2u * F, 1u, gDnAct, museW4A4Clip_};
+  GemmW4A4Args gDn{hsa(wDn.core), reinterpret_cast<const uint32_t *>(hsa(wDn.outputScale)),
+                   aCodes, aSa, aGw, bh("tmp"), H, F, T, H, (H + 127u) / 128u, (T + 63u) / 64u};
+
+  const auto &kQGu = qKernel(gGuAct, false);
+  const auto &kGGu = gKernel(gGuAct);
+  hrt::Runtime::DispatchItem items[4] = {
+      {&kQGu, &qGu, sizeof qGu, ((H >> 8) + 7u) / 8u, T, 1u, 256u},
+      {&kGGu, &gGu, sizeof gGu, gGu.nWgX, gGu.nWgY, 1u, 256u},
+  };
+  uint32_t nItems = 2u;
+  if (gDnAct) {
+    items[2] = {&qKernel(gDnAct, true), &qDn, sizeof qDn, ((F >> 8) + 7u) / 8u, T, 1u, 256u};
+    items[3] = {&gKernel(gDnAct), &gDn, sizeof gDn, gDn.nWgX, gDn.nWgY, 1u, 256u};
+    nItems = 4u;
+  }
+  a4_flush();
+  hipSeconds("ffn", hsa_->dispatch_batch(items, nItems));
+  a4_resume();
+  if (!gDnAct) {
+    muse_linear(p + "ffn_down", batch_.address + boff_["gu"], T, batch_.address + boff_["tmp"], true, true, true);
+    stamp("mlp.dn");
+  }
+}
+#endif
 
 void Model::muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
                         bool inFp16, bool outFp16, bool swiglu) {
@@ -509,10 +644,17 @@ void Model::muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, ui
   stamp("norm");
 
   // 5. Fused gate_up_proj + fused SwiGLU+quant + down_proj
-  muse_linear(p + "ffn_gate_up", R("xn"), T, R("gu"), fp16, fp16, false);
-  stamp("mlp.gu");
-  muse_linear(p + "ffn_down", R("gu"), T, R("tmp"), fp16, fp16, true);
-  stamp("mlp.dn");
+#ifdef WITH_HSA
+  if (museW4A4Group_ && batchMode && T >= museW4A4MinT_ && i >= museW4A4Lo_ && i <= museW4A4Hi_) {
+    muse_ffn_w4a4(i, T);
+  } else
+#endif
+  {
+    muse_linear(p + "ffn_gate_up", R("xn"), T, R("gu"), fp16, fp16, false);
+    stamp("mlp.gu");
+    muse_linear(p + "ffn_down", R("gu"), T, R("tmp"), fp16, fp16, true);
+    stamp("mlp.dn");
+  }
 
   // 6. Fused post_ffn_norm(1e-8) + residual + next layer pre_attn_norm (or output_norm on final layer)
   //    AND optional DFlash-2 tap export if layer i is in dflash2_->target_layers()!
@@ -688,11 +830,7 @@ void Model::muse_prefill(const std::vector<uint32_t> &ids, const std::vector<Ima
       for (uint32_t i = l0; i < l1; ++i)
         muse_layer(i, Tn, pos_, true, tapBase, tapStride);
       gpu_.submit_wait();
-      if (opt_.timing) {
-        auto ts = gpu_.read_ts(uint32_t(stamps_.size()));
-        for (std::size_t s = 1; s < stamps_.size() && s < ts.size(); ++s)
-          timing_[stamps_[s]] += (ts[s] - ts[s - 1]) * 1e-6;
-      }
+      collect_timing();
       emit_prefill_progress(off, Tn, total, l1, c.layers);
     }
     curSlot ^= 1u;

@@ -9,8 +9,10 @@ SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
 ROCR_PREFIX ?= $(if $(wildcard probes/rocr-local/root/opt/rocm/include),$(abspath probes/rocr-local/root)/opt/rocm,/opt/rocm)
 ROCR_USR    ?= $(if $(wildcard probes/rocr-local/root/usr/lib),$(abspath probes/rocr-local/root)/usr/lib,)
-HIPCC := clang -x hip --offload-arch=gfx1103 --offload-device-only --no-gpu-bundle-output -nogpulib -nogpuinc -O3 -std=c++17
-HSA_INC := -I$(ROCR_PREFIX)/include
+HIP_CLANG   ?= $(if $(wildcard /opt/rocm/llvm/bin/clang),/opt/rocm/llvm/bin/clang,clang)
+HIPCC := $(HIP_CLANG) -x hip --offload-arch=gfx1103 --offload-device-only --no-gpu-bundle-output -nogpulib -nogpuinc -O3 -std=c++17
+HSA_INC_DIR ?= $(if $(wildcard $(ROCR_PREFIX)/include/hsa/hsa.h),$(ROCR_PREFIX)/include,$(if $(wildcard build/rocm-dev/root/opt/rocm/core-10.0/include/hsa/hsa.h),$(abspath build/rocm-dev/root/opt/rocm/core-10.0/include),$(ROCR_PREFIX)/include))
+HSA_INC := -I$(HSA_INC_DIR)
 ifneq ($(ROCR_USR),)
   HSA_LINK := -L$(ROCR_PREFIX)/lib -Wl,-rpath-link,$(ROCR_USR) -lhsa-runtime64 -Wl,--disable-new-dtags,-rpath,$(ROCR_PREFIX)/lib:$(ROCR_USR)
 else
@@ -23,7 +25,7 @@ ENGINE_LIBS := -lvulkan
 ifeq ($(WITH_HSA),1)
   OBJS += $(BUILD)/hsa_rt.o
   ENGINE_FLAGS += -DWITH_HSA $(HSA_INC)
-  ENGINE_DEPS += $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
+  ENGINE_DEPS += $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco $(BUILD)/hip/fq4_w4a4.hsaco
   ENGINE_LIBS += $(HSA_LINK)
 endif
 

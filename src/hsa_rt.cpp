@@ -3,6 +3,7 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
+#include <chrono>
 #include <cstring>
 #include <sys/prctl.h>
 #include <fstream>
@@ -201,6 +202,59 @@ double Runtime::dispatch(const Kernel &k, const void *args, std::size_t argBytes
     sec = double(t.end - t.start) / double(freq);
   }
   return sec;
+}
+
+double Runtime::dispatch_batch(const DispatchItem *items, std::size_t count) {
+  if (count == 0)
+    return 0.0;
+  if (count == 1)
+    return dispatch(*items[0].k, items[0].args, items[0].argBytes, items[0].gx, items[0].gy,
+                    items[0].gz, items[0].threads);
+  if (count > 16)
+    throw Error("dispatch_batch: count > 16");
+  hsa_signal_store_relaxed(p_->signal, 1);
+  uint64_t baseIdx = hsa_queue_add_write_index_relaxed(p_->queue, count);
+  uint64_t argOff = 0;
+  uint32_t hdrs[16];
+  hsa_kernel_dispatch_packet_t *pkts[16];
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &it = items[i];
+    if (argOff + it.argBytes > 4096)
+      throw Error("dispatch_batch: kernarg overflow");
+    void *ka = static_cast<char *>(p_->kernarg) + argOff;
+    std::memcpy(ka, it.args, it.argBytes);
+    argOff = (argOff + it.argBytes + 63) & ~std::size_t(63);
+    auto *pkt = static_cast<hsa_kernel_dispatch_packet_t *>(p_->queue->base_address) +
+                ((baseIdx + i) % p_->queue->size);
+    std::memset(reinterpret_cast<char *>(pkt) + 4, 0, sizeof(*pkt) - 4);
+    pkt->setup = 3 << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+    pkt->workgroup_size_x = uint16_t(it.threads);
+    pkt->workgroup_size_y = pkt->workgroup_size_z = 1;
+    pkt->grid_size_x = it.gx * it.threads;
+    pkt->grid_size_y = it.gy;
+    pkt->grid_size_z = it.gz;
+    pkt->kernel_object = it.k->object;
+    pkt->kernarg_address = ka;
+    pkt->group_segment_size = it.k->group;
+    pkt->private_segment_size = it.k->priv;
+    pkt->completion_signal = (i + 1 == count) ? p_->signal : hsa_signal_t{0};
+    uint16_t acq = (i == 0) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+    uint16_t rel = (i + 1 == count) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+    uint16_t header = (HSA_PACKET_TYPE_KERNEL_DISPATCH << HSA_PACKET_HEADER_TYPE) |
+                      (1 << HSA_PACKET_HEADER_BARRIER) |
+                      (acq << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
+                      (rel << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    pkts[i] = pkt;
+    hdrs[i] = header | (uint32_t(pkt->setup) << 16);
+  }
+  auto t0 = std::chrono::steady_clock::now();
+  for (std::size_t i = count; i-- > 0;)
+    __atomic_store_n(reinterpret_cast<uint32_t *>(pkts[i]), hdrs[i], __ATOMIC_RELEASE);
+  hsa_signal_store_screlease(p_->queue->doorbell_signal, int64_t(baseIdx + count - 1));
+  while (hsa_signal_wait_scacquire(p_->signal, HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
+                                   HSA_WAIT_STATE_BLOCKED) != 0) {
+  }
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void *Runtime::import_dmabuf(int fd, std::size_t *bytes) {

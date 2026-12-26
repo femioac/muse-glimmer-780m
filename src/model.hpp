@@ -260,6 +260,8 @@ private:
                            const std::vector<float> &finalLogits, bool mtpHasFirst);
   // ---- Muse-Glimmer-1.5-30B (52-layer dense + DFlash-2), see muse.cpp
   void muse_init(const std::filesystem::path &spv);
+  void muse_init_w4a4(const std::filesystem::path &spv);
+  void muse_ffn_w4a4(uint32_t i, uint32_t T);
   void muse_upload_weights();
   void muse_alloc_batch();
   void muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
@@ -299,6 +301,12 @@ private:
   std::vector<uint8_t *> arenaHsa_;
   uint8_t *batchHsa_ = nullptr;
   std::map<std::string, void *> scaleMapHsa_;
+  uint32_t museW4A4Group_ = 0;   // 0 = off, 32 / 64 / 128 / 256 (mlp.gu, and mlp.dn default)
+  uint32_t museW4A4DnGroup_ = 0; // 0 = W4A8 Vulkan for mlp.dn, or 32 / 64 / 128 / 256
+  float museW4A4Clip_ = 1.0f;
+  uint32_t museW4A4MinT_ = 64;
+  uint32_t museW4A4Lo_ = 0;
+  uint32_t museW4A4Hi_ = 999;
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
