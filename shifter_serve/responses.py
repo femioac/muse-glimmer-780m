@@ -120,6 +120,18 @@ def extract_tool_map(tools):
     return from_exposed
 
 
+def extract_builtin_tools(tools):
+    """Map built-in Responses tool types (e.g. web_search) to server tool names."""
+    hints = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        t = tool.get("type")
+        if t in ("web_search", "web_search_preview", "web_search_preview_2025_03_11"):
+            hints.add("web_search")
+    return hints
+
+
 def _convert_responses_tools(tools):
     chat_tools, _, _ = _flatten_responses_tools(tools)
     return chat_tools

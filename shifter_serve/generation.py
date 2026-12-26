@@ -75,6 +75,9 @@ DEFAULT_MAX_TOKENS = 0
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
     is_muse = False
+    server_tools = None
+    debug_requests = False
+    slim_title_prompt = False
 
     def __init__(self, args):
         g = None

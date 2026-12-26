@@ -1,6 +1,7 @@
 """HTTP request handling for the shifter-780m server."""
 
 import json
+import os
 import socket
 import sys
 import time
@@ -8,7 +9,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote
 
-from shifter_serve.engine import ClientGone, Preempted, _socket_disconnected
+from shifter_serve.engine import ClientGone, DEFAULT_CACHE_DIR, Preempted, _socket_disconnected
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, MuseParser, parse_tool_calls
 from shifter_serve import responses as responses_api
@@ -32,9 +33,38 @@ def _think_close_index(held):
     return None
 
 
+def is_codex_thread_title(body):
+    cm = body.get("client_metadata")
+    if not isinstance(cm, dict):
+        return False
+    raw = cm.get("x-codex-turn-metadata")
+    if isinstance(raw, str):
+        try:
+            meta = json.loads(raw)
+        except ValueError:
+            return False
+    elif isinstance(raw, dict):
+        meta = raw
+    else:
+        return False
+    return isinstance(meta, dict) and meta.get("thread_source") == "thread_title"
+
+
+def _slim_codex_title_body(body):
+    msgs = body.get("messages") or []
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            out = dict(body)
+            out["messages"] = [m]
+            return out
+    return body
+
+
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
+    if is_codex_thread_title(body):
+        return True
     if body.get("tools"):
         return False
     msgs = body.get("messages") or []
@@ -225,15 +255,53 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
+    def _dump_debug_request(self, path, body):
+        if not getattr(self.model, "debug_requests", False):
+            return None
+        cache_dir = getattr(getattr(self.model, "engine", None), "cache_dir", "") or DEFAULT_CACHE_DIR
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            fname = f"debug-{ts}-{uuid.uuid4().hex[:8]}.json"
+            fpath = os.path.join(cache_dir, fname)
+            record = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "path": path,
+                "client": self.address_string() if hasattr(self, "client_address") else "",
+                "request": body,
+                "server_tool_rounds": [],
+            }
+            with open(fpath, "w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+            sys.stderr.write(f"debug: saved request to {fpath}\n")
+            return fpath, record
+        except OSError as e:
+            sys.stderr.write(f"debug: failed saving request: {e}\n")
+            return None
+
+    def _update_debug_record(self, debug_ctx, entry):
+        if not debug_ctx:
+            return
+        fpath, record = debug_ctx
+        record["server_tool_rounds"].append(entry)
+        try:
+            with open(fpath, "w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     def do_POST(self):
         self._stream_started = False
         self._stream_done = False
         self._stream_open = False
         self._responded = False
+        self._debug_ctx = None
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
             path = api_path(self.path)
+            if path in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/responses"):
+                self._debug_ctx = self._dump_debug_request(path, body)
             if path == "/v1/chat/completions":
                 self.chat(body)
             elif path == "/v1/completions":
@@ -540,9 +608,107 @@ class Handler(BaseHTTPRequestHandler):
         return {"reasoning": reasoning, "content": content, "calls": calls,
                 "finish": finish, "usage": usage, "stats": stats}
 
+    def _prepare_server_tools(self, body, ephemeral, tool_hints=None):
+        registry = None if ephemeral else getattr(self.model, "server_tools", None)
+        client_tools = body.get("tools")
+        if registry is None or not getattr(registry, "tools", None):
+            return body, None, set(), client_tools
+        merged_tools, server_names = registry.merge_tools(
+            client_tools,
+            tool_choice=body.get("tool_choice"),
+            extra_server_names=tool_hints,
+        )
+        if not server_names:
+            return body, None, set(), client_tools
+        eff_body = dict(body)
+        eff_body["tools"] = merged_tools
+        return eff_body, registry, server_names, client_tools
+
+    @staticmethod
+    def _merge_usage(acc, cur):
+        if acc is None:
+            return {
+                "prompt_tokens": cur["prompt_tokens"],
+                "completion_tokens": cur["completion_tokens"],
+                "total_tokens": cur["total_tokens"],
+                "prompt_tokens_details": dict(cur.get("prompt_tokens_details") or {}),
+                "completion_tokens_details": dict(cur.get("completion_tokens_details") or {}),
+                **({"shifter_compaction": cur["shifter_compaction"]} if "shifter_compaction" in cur else {}),
+            }
+        pt = acc["prompt_tokens"] + cur["prompt_tokens"]
+        ct = acc["completion_tokens"] + cur["completion_tokens"]
+        cached = (acc.get("prompt_tokens_details") or {}).get("cached_tokens", 0) + (cur.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        rt = (acc.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) + (cur.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+        out = {
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": pt + ct,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens_details": {"reasoning_tokens": rt},
+        }
+        if "shifter_compaction" in cur:
+            out["shifter_compaction"] = cur["shifter_compaction"]
+        return out
+
+    def _run_with_server_tools(self, first_ctx, eff_body, registry, server_names, client_tools,
+                               ephemeral, serial, on_delta=None, on_progress=None):
+        if registry is None or not server_names:
+            return self._chat_run(first_ctx, serial, on_delta=on_delta, on_progress=on_progress)
+        work_messages = list(eff_body.get("messages") or [])
+        ctx = first_ctx
+        total_usage = None
+        all_reasoning = []
+        max_rounds = registry.max_rounds
+        for round_idx in range(max_rounds + 1):
+            result = self._chat_run(ctx, serial, on_delta=on_delta, on_progress=on_progress)
+            total_usage = self._merge_usage(total_usage, result["usage"])
+            if result["reasoning"]:
+                all_reasoning.append(result["reasoning"].strip("\n"))
+            calls = result["calls"]
+            server_calls = [c for c in calls if (c.get("function") or {}).get("name") in server_names]
+            if not server_calls or round_idx >= max_rounds:
+                result["usage"] = total_usage
+                result["reasoning"] = "\n".join(all_reasoning)
+                return result
+            exec_results = registry.execute_calls(server_calls)
+            self._update_debug_record(getattr(self, "_debug_ctx", None), {
+                "round": round_idx,
+                "calls": server_calls,
+                "results": exec_results,
+            })
+            if on_delta is not None:
+                for r in exec_results:
+                    status = "ok" if r["ok"] else "error"
+                    note = f"\n[tool: {r['name']}] {status} ({r['elapsed_s']:.2f}s)\n"
+                    on_delta("reasoning", note)
+                    all_reasoning.append(note.strip("\n"))
+            asst_msg = {"role": "assistant", "content": result["content"], "tool_calls": server_calls}
+            if result["reasoning"]:
+                asst_msg["reasoning_content"] = result["reasoning"].strip("\n")
+            work_messages.append(asst_msg)
+            for r in exec_results:
+                work_messages.append({
+                    "role": "tool",
+                    "tool_call_id": r["call_id"],
+                    "name": r["name"],
+                    "content": r["content"],
+                })
+            next_body = dict(eff_body)
+            next_body["messages"] = work_messages
+            if round_idx + 1 >= max_rounds:
+                if client_tools:
+                    next_body["tools"] = client_tools
+                else:
+                    next_body.pop("tools", None)
+            ctx = self._chat_prepare(next_body, ephemeral)
+        return result
+
     def _chat_locked(self, body, ephemeral, serial=None):
         m = self.model
-        ctx = self._chat_prepare(body, ephemeral)
+        if getattr(m, "slim_title_prompt", False) and is_codex_thread_title(body):
+            body = _slim_codex_title_body(body)
+        eff_body, registry, server_names, client_tools = self._prepare_server_tools(body, ephemeral)
+        ctx = self._chat_prepare(eff_body, ephemeral)
         stream = bool(body.get("stream"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
@@ -564,9 +730,11 @@ class Handler(BaseHTTPRequestHandler):
             field = "reasoning_content" if kind == "reasoning" else "content"
             self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
 
-        result = self._chat_run(ctx, serial,
-                                on_delta=on_delta if stream else None,
-                                on_progress=on_progress)
+        result = self._run_with_server_tools(
+            ctx, eff_body, registry, server_names, client_tools, ephemeral, serial,
+            on_delta=on_delta if stream else None,
+            on_progress=on_progress,
+        )
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
         timings = self._build_timings(result["stats"])
@@ -613,7 +781,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses_locked(self, chat_body, resp_body, ephemeral, serial=None):
         m = self.model
-        ctx = self._chat_prepare(chat_body, ephemeral)
+        if getattr(m, "slim_title_prompt", False) and is_codex_thread_title(chat_body):
+            chat_body = _slim_codex_title_body(chat_body)
+        tool_hints = responses_api.extract_builtin_tools(resp_body.get("tools"))
+        eff_body, registry, server_names, client_tools = self._prepare_server_tools(
+            chat_body, ephemeral, tool_hints=tool_hints,
+        )
+        ctx = self._chat_prepare(eff_body, ephemeral)
         stream = bool(resp_body.get("stream"))
         resp_id = "resp_" + uuid.uuid4().hex
         created_at = int(time.time())
@@ -633,7 +807,10 @@ class Handler(BaseHTTPRequestHandler):
             emitter = None
             on_delta = None
 
-        result = self._chat_run(ctx, serial, on_delta=on_delta)
+        result = self._run_with_server_tools(
+            ctx, eff_body, registry, server_names, client_tools, ephemeral, serial,
+            on_delta=on_delta,
+        )
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
 

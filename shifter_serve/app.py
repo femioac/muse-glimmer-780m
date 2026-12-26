@@ -21,6 +21,7 @@ from shifter_serve.generation import Model
 from shifter_serve.http_api import Handler
 from shifter_serve.paths import REPO_ROOT as HERE
 from shifter_serve.prompt import DEFAULT_IMAGE_MAX_TOKENS
+from shifter_serve.server_tools import DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_TOOL_TIMEOUT, ToolRegistry
 
 
 def _http_url(host, port):
@@ -113,9 +114,27 @@ def main():
                     help="Minimum MemAvailable MiB required for background candidate state (default: 4096)")
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
+    ap.add_argument("--tools-dir", action="append", default=[],
+                    help="Directory of server-side tool plugins (.py); may be repeated")
+    ap.add_argument("--server-tools", default="",
+                    help="Comma-separated whitelist of server tool names to enable (default: all loaded)")
+    ap.add_argument("--server-tools-mode", choices=("merge", "when_empty"), default="merge",
+                    help="How to inject server tools: merge with client tools or only when request omits tools (default: merge)")
+    ap.add_argument("--max-tool-rounds", type=int, default=DEFAULT_MAX_TOOL_ROUNDS,
+                    help="Maximum server-side tool execution rounds per request (default: 6)")
+    ap.add_argument("--tool-timeout", type=float, default=DEFAULT_TOOL_TIMEOUT,
+                    help="Default per-tool execution timeout in seconds (default: 30)")
+    ap.add_argument("--debug-requests", action="store_true",
+                    help="Save incoming agent requests and server tool traces as debug-*.json in --cache-dir")
+    ap.add_argument("--slim-title-prompt", action="store_true",
+                    help="Trim AGENTS.md/permissions context from Codex thread_title requests, keeping only the title prompt")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
+    if args.max_tool_rounds < 1:
+        ap.error("--max-tool-rounds must be >= 1")
+    if args.tool_timeout <= 0:
+        ap.error("--tool-timeout must be > 0")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     generation.DEFAULT_MAX_TOKENS = args.max_tokens
     try:
@@ -126,6 +145,17 @@ def main():
     sys.stderr.flush()
     tLoad = time.time()
     Handler.model = Model(args)
+    Handler.model.debug_requests = args.debug_requests
+    Handler.model.slim_title_prompt = args.slim_title_prompt
+    if args.tools_dir:
+        allow = {n.strip() for n in args.server_tools.split(",") if n.strip()} or None
+        reg = ToolRegistry(
+            mode=args.server_tools_mode,
+            max_rounds=args.max_tool_rounds,
+            default_timeout=args.tool_timeout,
+        )
+        reg.load_dirs(args.tools_dir, allow_names=allow)
+        Handler.model.server_tools = reg
     loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
