@@ -39,6 +39,7 @@ uvec4 kvq4_128_ld8(uint64_t row, uint i8) {
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, gate, out_, part;
   uint nh, nkv, pos0, capacity, T, swa, gateStride, gateOff, kbPer, pad_;
+  uint64_t treeBuf;
 } p;
 
 const uint RS = 17u; // 16 uvec4 (128 halfs) + 1 pad
@@ -65,7 +66,9 @@ void main() {
   uint rows = min(16u, p.T - tok0);
   uint firstPos = p.pos0 + tok0;
   uint lastPos = firstPos + rows - 1u;
-  uint wgPStart = (p.swa > 0u && firstPos + 1u > p.swa) ? (firstPos + 1u - p.swa) : 0u;
+  bool isTree = (p.treeBuf != 0u);
+  uint minLogPos = isTree ? p.pos0 : firstPos;
+  uint wgPStart = (p.swa > 0u && minLogPos + 1u > p.swa) ? (minLogPos + 1u - p.swa) : 0u;
   uint kbStart = wgPStart >> 5u;
   uint nkb = (lastPos >> 5u) + 1u;
   if (SPLIT != 0u) {
@@ -82,9 +85,12 @@ void main() {
   uint q_local = lane & 15u;
   uint halfId = lane >> 4u;
   bool qr_ok = q_local < rows;
-  uint qpos = firstPos + min(q_local, rows - 1u);
+  uint qNode = tok0 + min(q_local, rows - 1u);
+  uint qMask = isTree ? U32(p.treeBuf).v[32u + qNode] : 0u;
+  uint qpos = isTree ? (p.pos0 + U32(p.treeBuf).v[qNode]) : (firstPos + min(q_local, rows - 1u));
   uint qPStart = (p.swa > 0u && qpos + 1u > p.swa) ? (qpos + 1u - p.swa) : 0u;
-  uint waveMaxQPStart = (p.swa > 0u && firstPos + 16u > p.swa) ? (firstPos + 16u - p.swa) : 0u;
+  uint maxWavePos = isTree ? (p.pos0 + p.T) : (firstPos + 16u);
+  uint waveMaxQPStart = (p.swa > 0u && maxWavePos > p.swa) ? (maxWavePos - p.swa) : 0u;
 
   const float LOG2E = 1.4426950408889634;
   const float scale2 = inversesqrt(128.0) * LOG2E;
@@ -121,7 +127,7 @@ void main() {
     KV[r0_ * RS + c0_] = load_kv(kvVB, min(kbBase + r0_, lastPos), c0_);
     KV[r1_ * RS + c1_] = load_kv(kvVB, min(kbBase + r1_, lastPos), c1_);
 
-    bool fullCausal = (rows == 16u) && (kbBase >= waveMaxQPStart) && (kbBase + 31u <= firstPos);
+    bool fullCausal = (rows == 16u) && (kbBase >= waveMaxQPStart) && (isTree ? (kbBase + 31u < p.pos0) : (kbBase + 31u <= firstPos));
     float mx = -1e30;
     float sv0[8], sv1[8];
     [[unroll]] for (uint r = 0u; r < 8u; ++r) {
@@ -130,8 +136,15 @@ void main() {
       float v0 = float(s0[r]) * scale2;
       float v1 = float(s1[r]) * scale2;
       if (!fullCausal) {
-        if (!qr_ok || k0 > qpos || k0 < qPStart) v0 = -1e30;
-        if (!qr_ok || k1 > qpos || k1 < qPStart) v1 = -1e30;
+        if (isTree) {
+          bool ok0 = qr_ok && ((k0 < p.pos0) ? (k0 >= qPStart) : (k0 < p.pos0 + p.T && (((qMask >> (k0 - p.pos0)) & 1u) != 0u)));
+          bool ok1 = qr_ok && ((k1 < p.pos0) ? (k1 >= qPStart) : (k1 < p.pos0 + p.T && (((qMask >> (k1 - p.pos0)) & 1u) != 0u)));
+          if (!ok0) v0 = -1e30;
+          if (!ok1) v1 = -1e30;
+        } else {
+          if (!qr_ok || k0 > qpos || k0 < qPStart) v0 = -1e30;
+          if (!qr_ok || k1 > qpos || k1 < qPStart) v1 = -1e30;
+        }
       }
       sv0[r] = v0;
       sv1[r] = v1;

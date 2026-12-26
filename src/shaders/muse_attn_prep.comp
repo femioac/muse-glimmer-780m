@@ -39,6 +39,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t x, qh, kcache, vcache;
   uint nh, nkv, pos0, capacity, swa, xStride, useRope;
   float eps, theta, qkScale;
+  uint64_t treeBuf;
 } p;
 
 shared float red[4];
@@ -79,10 +80,11 @@ void main() {
   if (p.useRope != 0u) {
     vals[d] = a;
     barrier();
+    uint ropePos = (p.treeBuf != 0u) ? (p.pos0 + U32(p.treeBuf).v[t]) : pos;
     uint half_ = 64u;
     uint i = d % half_;
     float freq = pow(p.theta, -2.0 * float(i) / 128.0);
-    float ang = float(pos) * freq;
+    float ang = float(ropePos) * freq;
     float c = cos(ang), sn = sin(ang);
     a = (d < half_) ? (vals[d] * c - vals[d + half_] * sn) : (vals[d] * c + vals[d - half_] * sn);
   }

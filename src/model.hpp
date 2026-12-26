@@ -18,6 +18,7 @@
 #include <future>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,12 @@ public:
   bool is_muse() const { return isMuse_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
                       std::vector<std::vector<float>> &outLogits);
+  void muse_verify_forward_tree(const std::vector<uint32_t> &tokens,
+                                const std::vector<uint32_t> &depth,
+                                const std::vector<uint32_t> &mask);
+  std::span<const float> muse_verify_logits_row(uint32_t node) const;
+  void muse_verify_commit_tree(const std::vector<uint32_t> &path,
+                               std::span<const float> finalLogits);
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
   // verify_forward: rolls back GDN state if keep < tokens.size(), refreshes
   // MTP KV for accepted tokens, updates mtp_last_h, advances pos_ += keep.
@@ -275,12 +282,13 @@ private:
   void muse_linear(const std::string &wname, uint64_t inAddr, uint32_t T, uint64_t outAddr,
                    bool inFp16, bool outFp16, bool swiglu);
   void muse_layer(uint32_t i, uint32_t T, uint32_t pos0, bool batchMode, uint64_t tapBase,
-                  uint32_t tapStrideFloats);
+                  uint32_t tapStrideFloats, uint64_t treeBuf = 0ull);
   void muse_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits);
   std::vector<float> muse_step(uint32_t token, int stopAfter);
   void muse_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void muse_verify_forward(const std::vector<uint32_t> &tokens,
                            std::vector<std::vector<float>> &outLogits);
+  void muse_record_compact(uint32_t pos0, uint32_t keep);
   void muse_flush_dflash2_commit();
   void muse_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                           const std::vector<float> &finalLogits);
@@ -322,10 +330,12 @@ private:
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
   vk::Buffer ggHeadZero_, ggHeadCnt_;
-  vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_, treeIo_;
   uint32_t lastVerifyT_ = 0;
   uint32_t musePendingDflashT_ = 0;
   uint32_t musePendingDflashPos_ = 0;
+  uint32_t musePendingCompactKeep_ = 0;
+  uint32_t musePendingCompactPos_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<Dflash2Engine> dflash2_;

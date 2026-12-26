@@ -469,7 +469,8 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
                                                  uint32_t pos0, uint32_t K, bool /*adaptive*/,
                                                  Dflash2Lattice *outLattice,
                                                  uint32_t pendingCtxT, uint32_t pendingCtxPos0,
-                                                 uint64_t pendingCtxTapAddr) {
+                                                 uint64_t pendingCtxTapAddr,
+                                                 const std::function<void()> &preCtxFn) {
   K = std::min(K, cfg_.blockSize - 1u);
   const uint32_t T = 1u + K;
   const uint32_t H = cfg_.hidden;
@@ -499,6 +500,10 @@ std::vector<uint32_t> Dflash2Engine::draft_block(uint32_t anchorTok,
   stamps_.clear();
   gpu_.begin();
   stamp("start");
+  if (preCtxFn) {
+    preCtxFn();
+    gpu_.barrier();
+  }
   if (pendingCtxT > 0u) {
     store_context_kv(pendingCtxT, pendingCtxPos0, pendingCtxTapAddr, false);
     stamp("df.ctx");

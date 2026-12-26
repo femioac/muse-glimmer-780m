@@ -21,8 +21,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -407,13 +409,334 @@ int serve_stdio(Model &m) {
         float cumConf = 1.0f;
         if (m.dflash2_enabled() &&
             (sp.temperature > 0.f || sp.presence != 0.f || sp.repetition != 1.0f)) {
+          static const uint32_t envTreeNodes = []() -> uint32_t {
+            if (const char *e = std::getenv("ENGINE_TREE_NODES"))
+              return std::min<uint32_t>(32u, uint32_t(std::strtoul(e, nullptr, 10)));
+            return 16u;
+          }();
+          static const uint32_t envTreeMaxBranch = []() -> uint32_t {
+            if (const char *e = std::getenv("ENGINE_TREE_MAX_BRANCH"))
+              return std::max<uint32_t>(1u, uint32_t(std::strtoul(e, nullptr, 10)));
+            return 3u;
+          }();
+          static const bool envTreeStats = []() -> bool {
+            const char *e = std::getenv("ENGINE_TREE_STATS");
+            return e && e[0] == '1';
+          }();
+          static const bool envTreeDet = []() -> bool {
+            const char *e = std::getenv("ENGINE_TREE_DET");
+            return e && e[0] == '1';
+          }();
+          static const float envScoreScale = []() -> float {
+            if (const char *e = std::getenv("ENGINE_DFLASH_SCORE_SCALE")) {
+              float v = std::strtof(e, nullptr);
+              if (v > 0.0f) return v;
+            }
+            return 1.0f;
+          }();
+          static const float envPostCap = []() -> float {
+            if (const char *e = std::getenv("ENGINE_DFLASH_POST_SOFTCAP")) {
+              float v = std::strtof(e, nullptr);
+              if (v > 0.0f) return v;
+            }
+            return 0.0f;
+          }();
+
           Dflash2Lattice lat;
           m.dflash2_draft_lattice(tok0, K, lat);
           const uint32_t topK = lat.topK;
+          auto prepRow = [&](uint32_t pos, uint32_t pred, std::vector<float> &buf) {
+            const float *src = lat.scores.data() + (uint64_t(pos) * topK + (pos == 0u ? 0u : pred)) * topK;
+            buf.resize(topK);
+            for (uint32_t k = 0u; k < topK; ++k) {
+              float v = src[k] * envScoreScale;
+              if (envPostCap > 0.0f) v = envPostCap * std::tanh(v / envPostCap);
+              buf[k] = v;
+            }
+          };
+
+          const uint32_t maxTree = std::min<uint32_t>(envTreeNodes, remCap);
+          if (maxTree >= 2u && lat.K >= 1u) {
+            // Lossless entropy-adaptive tree verification over DFlash-2's Top-16 lattice.
+            struct TreeChild {
+              uint32_t nodeIdx;
+              uint32_t tok;
+              SparseDist q;
+            };
+            struct TreeNode {
+              uint32_t tok = 0;
+              uint32_t parent = 0;
+              uint32_t depth = 0;
+              uint32_t candSlot = 0;
+              uint32_t mask = 0;
+              double reachProb = 1.0;
+              double failProb = 1.0; // prob of reaching next sibling of this node
+              double remMass = 0.0;
+              ToolGrammar::State st{};
+              SparseDist remDist;
+              std::vector<TreeChild> children;
+            };
+            const bool hasPen = (sp.presence != 0.0f || sp.repetition != 1.0f);
+            std::vector<TreeNode> nodes;
+            nodes.reserve(maxTree);
+            nodes.push_back(TreeNode{tok0, 0u, 0u, 0u, 1u, 1.0, 1.0, 0.0, stAfter[0], {}, {}});
+
+            std::vector<float> rowBuf;
+            auto initRemDist = [&](uint32_t u) {
+              const uint32_t d = nodes[u].depth;
+              if (d >= lat.K || d >= maxNew - 1u || stop.count(nodes[u].tok)) return;
+              prepRow(d, nodes[u].candSlot, rowBuf);
+              std::span<const uint32_t> ids(lat.candIdx.data() + uint64_t(d) * topK, topK);
+              auto allowD = allowAt(nodes[u].st);
+              if (hasPen) {
+                auto pathSeen = seen;
+                for (uint32_t curNode = u; curNode != 0u; curNode = nodes[curNode].parent)
+                  pathSeen.insert(nodes[curNode].tok);
+                nodes[u].remDist = sample_dist(rowBuf, ids, sp, pathSeen, ptr(allowD));
+              } else {
+                nodes[u].remDist = sample_dist(rowBuf, ids, sp, seen, ptr(allowD));
+              }
+              nodes[u].remMass = nodes[u].remDist.items.empty() ? 0.0 : 1.0;
+            };
+            initRemDist(0u);
+
+            auto estAccept = [](const TreeNode &nd) -> double {
+              double topP = 0.0;
+              for (const auto &it : nd.remDist.items)
+                if (it.second > topP) topP = it.second;
+              if (nd.children.empty()) {
+                // Calibrated empirical acceptance: ~0.40 at high entropy (topP=0.2), ~0.95 at low entropy (topP=1.0).
+                return std::min(0.96, 0.25 + 0.71 * topP);
+              }
+              const double condTop = (nd.remMass > 1e-9) ? (topP / nd.remMass) : 0.0;
+              return std::min(0.80, (0.25 + 0.45 * condTop) * std::min(1.0, nd.remMass + 0.15));
+            };
+
+            while (nodes.size() < maxTree) {
+              uint32_t bestU = UINT32_MAX;
+              double bestScore = 0.0;
+              double bestAlpha = 0.0;
+              for (uint32_t u = 0u; u < nodes.size(); ++u) {
+                if (nodes[u].remDist.items.empty() || nodes[u].remMass <= 1e-9) continue;
+                if (nodes[u].children.size() >= envTreeMaxBranch) continue;
+                double alpha = 0.0;
+                double sc = 0.0;
+                if (envTreeDet) {
+                  double topP = 0.0;
+                  for (const auto &it : nodes[u].remDist.items)
+                    if (it.second > topP) topP = it.second;
+                  alpha = topP;
+                  sc = nodes[u].reachProb * topP;
+                } else {
+                  alpha = estAccept(nodes[u]);
+                  sc = nodes[u].reachProb * nodes[u].failProb * alpha;
+                }
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  bestAlpha = alpha;
+                  bestU = u;
+                }
+              }
+              if (bestU == UINT32_MAX) break;
+
+              SparseDist qStep;
+              uint32_t dtok = 0u;
+              double pOrig = 0.0;
+              auto &rem = nodes[bestU].remDist.items;
+              if (envTreeDet) {
+                std::size_t bestIdx = 0;
+                for (std::size_t i = 1; i < rem.size(); ++i)
+                  if (rem[i].second > rem[bestIdx].second) bestIdx = i;
+                dtok = rem[bestIdx].first;
+                pOrig = rem[bestIdx].second;
+                rem.erase(rem.begin() + std::ptrdiff_t(bestIdx));
+                qStep.items.emplace_back(dtok, 1.0);
+              } else {
+                double sumRem = 0.0;
+                for (const auto &it : rem) sumRem += it.second;
+                if (sumRem <= 1e-12) {
+                  rem.clear();
+                  nodes[bestU].remMass = 0.0;
+                  continue;
+                }
+                qStep.items.reserve(rem.size());
+                for (const auto &it : rem)
+                  qStep.items.emplace_back(it.first, it.second / sumRem);
+                dtok = draw_dist(qStep, rng);
+                for (std::size_t i = 0; i < rem.size(); ++i) {
+                  if (rem[i].first == dtok) {
+                    pOrig = rem[i].second;
+                    rem.erase(rem.begin() + std::ptrdiff_t(i));
+                    break;
+                  }
+                }
+              }
+              nodes[bestU].remMass = rem.empty() ? 0.0 : std::max(0.0, nodes[bestU].remMass - pOrig);
+              const double childReach = envTreeDet ? (nodes[bestU].reachProb * pOrig) : bestScore;
+              if (!envTreeDet)
+                nodes[bestU].failProb *= std::max(0.02, 1.0 - bestAlpha);
+
+              const uint32_t pos = nodes[bestU].depth;
+              const uint32_t *ids = lat.candIdx.data() + uint64_t(pos) * topK;
+              uint32_t cSlot = 0u;
+              for (uint32_t k = 0u; k < topK; ++k) {
+                if (ids[k] == dtok) { cSlot = k; break; }
+              }
+
+              const uint32_t childIdx = uint32_t(nodes.size());
+              TreeNode child;
+              child.tok = dtok;
+              child.parent = bestU;
+              child.depth = pos + 1u;
+              child.candSlot = cSlot;
+              child.mask = nodes[bestU].mask | (1u << childIdx);
+              child.reachProb = childReach;
+              child.failProb = 1.0;
+              child.st = after(nodes[bestU].st, dtok);
+              nodes[bestU].children.push_back(TreeChild{childIdx, dtok, std::move(qStep)});
+              nodes.push_back(std::move(child));
+              initRemDist(childIdx);
+            }
+
+            const uint32_t draftedTree = uint32_t(nodes.size() - 1u);
+            if (draftedTree == 0u) {
+              m.step(tok0);
+              gst = stAfter[0];
+              reply({{"toks", {tok0}}, {"consumed", {true}},
+                     {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+              continue;
+            }
+
+            std::vector<uint32_t> tToks(nodes.size()), tDepth(nodes.size()), tMask(nodes.size());
+            for (uint32_t i = 0u; i < nodes.size(); ++i) {
+              tToks[i] = nodes[i].tok;
+              tDepth[i] = nodes[i].depth;
+              tMask[i] = nodes[i].mask;
+            }
+            m.muse_verify_forward_tree(tToks, tDepth, tMask);
+
+            auto probOf = [](const SparseDist &d, uint32_t id) -> double {
+              for (const auto &[t, pr] : d.items)
+                if (t == id) return pr;
+              return 0.0;
+            };
+
+            std::vector<uint32_t> accPath{0u};
+            std::vector<uint32_t> outToks{tok0};
+            std::vector<bool> outConsumed{true};
+            uint32_t curNode = 0u, acceptedTree = 0u;
+
+            while (true) {
+              auto tlog = m.muse_verify_logits_row(curNode);
+              auto allowV = allowAt(nodes[curNode].st);
+              SparseDist pCur = sample_dist(tlog, {}, sp, seen, ptr(allowV));
+              if (pCur.items.empty())
+                pCur = sample_dist(tlog, {}, sp, seen);
+
+              if (nodes[curNode].children.empty()) {
+                uint32_t bonus = draw_dist(pCur, rng);
+                m.muse_verify_commit_tree(accPath, tlog);
+                seen.insert(bonus);
+                if (stop.count(bonus) && outToks.size() < maxNew) {
+                  outToks.push_back(bonus);
+                  outConsumed.push_back(false);
+                } else {
+                  pendingTok = bonus;
+                }
+                gst = nodes[curNode].st;
+                break;
+              }
+
+              bool advanced = false;
+              bool hitStop = false;
+              uint32_t chIdx = 0u;
+              for (const auto &ch : nodes[curNode].children) {
+                double pTok = probOf(pCur, ch.tok);
+                double qTok = probOf(ch.q, ch.tok);
+                bool ok = (pTok >= qTok && pTok > 0.0);
+                if (!ok && qTok > 0.0) {
+                  std::uniform_real_distribution<double> u(0.0, 1.0);
+                  if (u(rng) * qTok < pTok) ok = true;
+                }
+                if (ok) {
+                  if (envTreeStats && chIdx > 0u)
+                    std::fprintf(stderr, "tree: branch_hit depth=%u child=%u pTok=%.3f qTok=%.3f\n",
+                                 nodes[curNode].depth, chIdx, pTok, qTok);
+                  seen.insert(ch.tok);
+                  if (stop.count(ch.tok)) {
+                    m.muse_verify_commit_tree(accPath, tlog);
+                    outToks.push_back(ch.tok);
+                    outConsumed.push_back(false);
+                    gst = nodes[curNode].st;
+                    hitStop = true;
+                  } else {
+                    ++acceptedTree;
+                    accPath.push_back(ch.nodeIdx);
+                    outToks.push_back(ch.tok);
+                    outConsumed.push_back(true);
+                    curNode = ch.nodeIdx;
+                    advanced = true;
+                  }
+                  break;
+                }
+                if (envTreeStats && nodes[curNode].depth == 0u) {
+                  double ov = 0.0, pInQ = 0.0;
+                  for (const auto &[t, pr] : pCur.items) {
+                    double qv = probOf(ch.q, t);
+                    ov += std::min(pr, qv);
+                    if (qv > 0.0) pInQ += pr;
+                  }
+                  std::fprintf(stderr, "  rej d=0 ch=%u tok=%u p=%.3f q=%.3f ov=%.3f pInQ=%.3f pN=%zu qN=%zu\n",
+                               chIdx, ch.tok, pTok, qTok, ov, pInQ, pCur.items.size(), ch.q.items.size());
+                }
+                ++chIdx;
+                // Rejected branch: exact residual pCur := normalize(max(0, pCur - ch.q)).
+                SparseDist nextP;
+                nextP.items.reserve(pCur.items.size());
+                double sumDiff = 0.0;
+                for (const auto &[t, pr] : pCur.items) {
+                  double diff = pr - probOf(ch.q, t);
+                  if (diff > 0.0) {
+                    nextP.items.emplace_back(t, diff);
+                    sumDiff += diff;
+                  }
+                }
+                if (sumDiff > 1e-12) {
+                  for (auto &it : nextP.items) it.second /= sumDiff;
+                  pCur = std::move(nextP);
+                }
+              }
+              if (hitStop) break;
+              if (advanced) continue;
+
+              // All children rejected: sample correction from residual pCur.
+              uint32_t corr = draw_dist(pCur, rng);
+              seen.insert(corr);
+              m.muse_verify_commit_tree(accPath, tlog);
+              if (stop.count(corr)) {
+                outToks.push_back(corr);
+                outConsumed.push_back(false);
+              } else {
+                pendingTok = corr;
+              }
+              gst = nodes[curNode].st;
+              break;
+            }
+            if (envTreeStats) {
+              uint32_t maxD = 0u, rootCh = uint32_t(nodes[0].children.size());
+              for (const auto &nd : nodes) maxD = std::max(maxD, nd.depth);
+              std::fprintf(stderr, "tree: acc=%u/%u maxD=%u rootCh=%u leaf=%d\n",
+                           acceptedTree, draftedTree, maxD, rootCh, nodes[curNode].children.empty() ? 1 : 0);
+            }
+            reply({{"toks", outToks}, {"consumed", outConsumed},
+                   {"pos", m.position()}, {"drafted", draftedTree}, {"accepted", acceptedTree}});
+            continue;
+          }
+
           uint32_t pred = 0u;
           for (uint32_t pos = 0u; pos < lat.K; ++pos) {
-            std::span<const float> row(
-                lat.scores.data() + (uint64_t(pos) * topK + (pos == 0u ? 0u : pred)) * topK, topK);
+            std::vector<float> row;
+            prepRow(pos, pred, row);
             std::span<const uint32_t> ids(lat.candIdx.data() + uint64_t(pos) * topK, topK);
             auto allowD = allowAt(stAfter.back());
             auto q = sample_dist(row, ids, sp, draftSeen, ptr(allowD));

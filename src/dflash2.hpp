@@ -70,7 +70,8 @@ public:
                                     uint32_t pos0, uint32_t K, bool adaptive = true,
                                     Dflash2Lattice *outLattice = nullptr,
                                     uint32_t pendingCtxT = 0, uint32_t pendingCtxPos0 = 0,
-                                    uint64_t pendingCtxTapAddr = 0);
+                                    uint64_t pendingCtxTapAddr = 0,
+                                    const std::function<void()> &preCtxFn = {});
 
   uint64_t kv_snapshot_bytes() const { return kvCache_.size; }
   void record_snapshot_kv(const vk::Buffer &dst) const;

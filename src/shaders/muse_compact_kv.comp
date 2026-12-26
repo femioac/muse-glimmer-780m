@@ -1,0 +1,54 @@
+#version 460
+// In-place compaction of accepted speculative-tree path into contiguous KV & DFlash-2 tap slots.
+// For each accepted step k in 0..keep-1 with node index src = path[k] (strictly increasing, src >= k),
+// copies slot (pos0 + src) -> (pos0 + k) in sequential k order per slice so no unread source is overwritten.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t swaBuf, globBuf, tapBuf, pathBuf;
+  uint pos0, keep, swaCap, globCap, swaSlices, globSlices, kvElemBytes, tapFloats;
+} p;
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (wg < p.swaSlices) {
+    if (tid >= 64u) return; // 256 B = 64 uint32s
+    uint64_t sliceBase = p.swaBuf + uint64_t(wg) * uint64_t(p.swaCap) * 256u;
+    for (uint k = 0u; k < p.keep; ++k) {
+      uint src = U32(p.pathBuf).v[k];
+      if (src == k) continue;
+      uint srcSlot = (p.pos0 + src) % p.swaCap;
+      uint dstSlot = (p.pos0 + k) % p.swaCap;
+      uint v = U32(sliceBase + uint64_t(srcSlot) * 256u).v[tid];
+      U32(sliceBase + uint64_t(dstSlot) * 256u).v[tid] = v;
+    }
+    return;
+  }
+
+  uint gIdx = wg - p.swaSlices;
+  if (gIdx < p.globSlices) {
+    uint rowWords = p.kvElemBytes >> 2u;
+    if (tid >= rowWords) return;
+    uint64_t sliceBase = p.globBuf + uint64_t(gIdx) * uint64_t(p.globCap) * uint64_t(p.kvElemBytes);
+    for (uint k = 0u; k < p.keep; ++k) {
+      uint src = U32(p.pathBuf).v[k];
+      if (src == k) continue;
+      uint v = U32(sliceBase + uint64_t(p.pos0 + src) * uint64_t(p.kvElemBytes)).v[tid];
+      U32(sliceBase + uint64_t(p.pos0 + k) * uint64_t(p.kvElemBytes)).v[tid] = v;
+    }
+    return;
+  }
+
+  if (p.tapBuf == 0u || p.tapFloats == 0u) return;
+  uint tIdx = (gIdx - p.globSlices) * 128u + tid;
+  if (tIdx >= p.tapFloats) return;
+  for (uint k = 0u; k < p.keep; ++k) {
+    uint src = U32(p.pathBuf).v[k];
+    if (src == k) continue;
+    uint v = U32(p.tapBuf + (uint64_t(src) * uint64_t(p.tapFloats) + uint64_t(tIdx)) * 4u).v[0];
+    U32(p.tapBuf + (uint64_t(k) * uint64_t(p.tapFloats) + uint64_t(tIdx)) * 4u).v[0] = v;
+  }
+}

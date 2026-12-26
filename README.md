@@ -14,7 +14,7 @@ This repository extends [`busterwood/shifter-780m`](https://github.com/busterwoo
 ## Highlights — Muse-Glimmer-1.5-30B on Radeon 780M (32 GB UMA)
 
 - **Native Meta QAD `FQ4-G256` (zero requantization loss):** Streams official `Muse-Glimmer-1.5-30B-INT4` + `DFlash-2` safetensors directly into RDNA3-aligned GGUF in **16.1 s** (`14.92 GiB` GPU resident for Target + DFlash-2, or `16.63 GiB` with the full 50-layer ViT-G/14 vision tower).
-- **DFlash-2 Block-Diffusion Speculative Decoding (`K=15`):** Fused dynamic grouped conv (`conv+res+norm`), single-pass Top-16 codebook lattice selector (`0.80 ms`), lossless probabilistic rejection sampling, zero-overhead SWA-3072 rollback, and deferred KV commit — delivering **20–45 tok/s** generation (**3.4×–7.4×** over 5.9 tok/s 1-token decode).
+- **DFlash-2 Block-Diffusion Speculative Decoding (`K=15`) + Lossless Lattice Tree Verification:** Fused dynamic grouped conv (`conv+res+norm`), single-pass Top-16 codebook lattice selector (`0.80 ms`), entropy-adaptive `T=16` tree verification with in-place GPU KV/tap compaction (`muse_compact_kv.comp`), zero-copy verify logits, and mathematically lossless multi-branch residual rejection sampling — boosting high-entropy `T=1.0` generation by **+9.5%** (`13.00 → 14.23 tok/s`, up to **+30.6%** on hard prompts; **20–45 tok/s** on code/greedy workloads, **3.4×–7.4×** over 5.9 tok/s 1-token decode).
 - **Hand-tuned RDNA3 `INT8` & `FP16` WMMA Vulkan Shaders:** Double-buffered register-fold `gemm_fq4_m64` reaches **12.1–12.2 TOPS** (~81% of 780M INT8 WMMA hardware ceiling), sustaining **199–210 tok/s** prefill at 5K and **185–191 tok/s** at 16K–32K context.
 - **Native QAT Global `KV Q4 (g=32)`:** Cuts 13-layer Global NoPE KV cache to **`80 B/row`** (`397 MiB` at 100K context, `-41%` vs Q8) with **100% PASS** on 16K and 32K Needle-in-a-Haystack (NIAH) retrieval.
 - **Native INT4/INT8 50-layer ViT-G/14 Vision:** Preserves Meta's IMATRIX-calibrated `q4_g32` / `q8_g32` vision weights bit-for-bit (`1.55 GiB`, packed in **2.0 s**), encoding `448×224` in **`461 ms`** and `1008×560` (6 sparse windows) in **`3.27 s`** with SHA-256 image-hash KV prefix caching.
@@ -36,6 +36,7 @@ This repository extends [`busterwood/shifter-780m`](https://github.com/busterwoo
 | Muse-Glimmer Generation / Multimodal Workload | Measured Throughput | Key Metrics |
 |---|---:|---|
 | 1-token Decode (no speculation, 5K ctx) | **5.9 tok/s** | `168.7 ms/tok` (~93 GB/s effective DRAM BW) |
+| High-Entropy Reasoning (`T=1.0, top_p=0.95`, `Tree-16`, 4×2 runs) | **14.23 tok/s** *(+9.5% vs linear)* | `223.9 ms/rnd`, `3.19 tok/rnd` (100% lossless target dist) |
 | Code Generation (`T=1.0`, `DFlash-2 K=15`, 256 tok) | **20.2–24.6 tok/s** | `230 ms/rnd`, `4.8–6.1 tok/rnd` (5K continuation) |
 | Greedy Code Continuation (`5K` ctx, `DFlash-2 K=15`) | **44.0 tok/s** | `14.17 tok/rnd` (89.8% draft acceptance, **7.4×**) |
 | ATEM Tool-Call Grammar + `DFlash-2 K=15` | **45.2 tok/s** | `10.89 tok/rnd`, 100% schema-valid JSON args |
@@ -88,8 +89,8 @@ This repository extends [`busterwood/shifter-780m`](https://github.com/busterwoo
 ### 1. Clone and build
 
 ```sh
-git clone https://github.com/femioac/shifter-780m.git
-cd shifter-780m
+git clone https://github.com/femioac/muse-glimmer-780m.git
+cd muse-glimmer-780m
 
 # Pure-Vulkan build (default, zero ROCm dependency)
 make -j$(nproc) build/engine build/spv/.stamp
@@ -128,8 +129,11 @@ mkdir -p models/muse-glimmer
 ### 3. Start the OpenAI / Codex server
 
 ```sh
-# Recommended default: Pure Vulkan W4A8 + Global KV Q4 + DFlash-2 K=15 + auto ViT-G/14
+# Recommended default: Pure Vulkan W4A8 + Global KV Q4 + DFlash-2 K=15 + Tree-16 + auto ViT-G/14
 ./scripts/serve-muse-int4.sh --port 8080 --capacity 32768
+
+# Multi-session preset (262K ctx + 2 parked GPU session slots up to 131K each, avoids re-prefill on session switch)
+./scripts/serve-muse-int4-multi.sh --port 8080
 
 # Optional: disable vision encoder to save 1.65 GiB VRAM
 ./scripts/serve-muse-int4.sh --port 8080 --capacity 32768 --mmproj none
@@ -183,6 +187,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|
 | `ENGINE_KV_Q4` | `1` | Meta QAT 4-bit Global KV cache (`80 B/row`, `-41%` KV VRAM vs Q8). Set `0` to disable. |
 | `ENGINE_KV_Q8` | `0` | 8-bit Global KV cache (`136 B/row`). Use `ENGINE_KV_Q4=0 ENGINE_KV_Q8=1` for ~1% lower long-ctx PPL. |
+| `ENGINE_TREE_NODES` | `16` | Lossless DFlash-2 lattice tree verification budget (`2..32`, default `16` optimal on 780M; `0` = linear chain). |
+| `ENGINE_TREE_MAX_BRANCH` | `3` | Max sibling branches per tree node during stochastic tree expansion. |
 | `ENGINE_MUSE_W4A4` | `0` *(off)* | Opt-in HSA `INT4 WMMA` FFN prefill (`32` = quality-first `+17%`, `64` = speed-first `+34%`; `1` aliases `32`). Requires `WITH_HSA=1` & `cwsr_enable=0`. |
 | `ENGINE_MUSE_W4A4_LAYERS` | `1-50` | Layer range using `W4A4` (skips outlier-sensitive first & last layers by default). |
 | `ENGINE_MUSE_W4A4_DN` | same as `W4A4` | Override `ffn_down` activation group size independently (`0` keeps `ffn_down` on Vulkan `W4A8`). |
@@ -226,7 +232,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 - **Zero-config auto-detection:** `serve.py` automatically detects architecture, tokenizer, chat template, tool-call grammar (`ATEM` for Muse, XML/JSON for Qwen/Inkling), speculative drafter defaults, and companion vision/engram files.
 - **OpenAI `/v1/chat/completions` & `/v1/responses`:** Exposes Codex-compatible `/v1/models` metadata (`default_reasoning_level`, `supported_reasoning_levels`), namespace tools (`ns.fn`), and streaming `"prefill"` progress heartbeats every ~0.5 s so coding agents never time out on long prompts.
-- **4-tier KV prefix cache:** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including full DFlash-2 ring-KV snapshots and SHA-256 image-hash prefix matching across multimodal turns.
+- **4-tier KV prefix cache & instant client-abort recovery:** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including full DFlash-2 ring-KV snapshots, SHA-256 image-hash prefix matching, live divergence logging, and `SIGUSR1` mid-prefill/decode cancellation on client disconnect (e.g. Codex `Esc`) with automatic checkpoint rewind.
 - **Desktop-friendly async compute:** Dispatches on a low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`) with sparse paged virtual KV allocation (`--capacity 204800` max) and automatic GTT spillover.
 
 ---

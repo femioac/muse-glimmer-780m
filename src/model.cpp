@@ -585,6 +585,7 @@ void Model::reset() {
     return;
   }
   musePendingDflashT_ = 0;
+  musePendingCompactKeep_ = 0;
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
@@ -1256,6 +1257,7 @@ bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   musePendingDflashT_ = 0;
+  musePendingCompactKeep_ = 0;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
