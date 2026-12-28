@@ -221,6 +221,8 @@ class MuseParser:
         self.reasoning = ""
         self.content = ""
         self.calls = []
+        self.segments = []
+        self._seg_buf = ""
         self._strings = _string_params(tools)
 
     def _find_next(self, tags):
@@ -245,11 +247,13 @@ class MuseParser:
                         args[k] = json.loads(v)
                     except ValueError:
                         args[k] = v
-            self.calls.append({
+            call = {
                 "id": "call_" + uuid.uuid4().hex[:24],
                 "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
-            })
+            }
+            self.calls.append(call)
+            self.segments.append(("call", call))
 
     def feed(self, chunk):
         self.buf += chunk
@@ -280,8 +284,10 @@ class MuseParser:
                 self.recipient = rec
                 if rec == "self":
                     self.mode = "thinking"
+                    self._seg_buf = ""
                 elif rec in ("user", "commentary"):
                     self.mode = "content"
+                    self._seg_buf = ""
                 else:
                     self.mode = "tool"
             elif self.mode in ("thinking", "content"):
@@ -292,10 +298,14 @@ class MuseParser:
                     self.buf = self.buf[i + len(tag):]
                     if piece:
                         out.append((kind, piece))
+                        self._seg_buf += piece
                         if kind == "reasoning":
                             self.reasoning += piece
                         else:
                             self.content += piece
+                    if self._seg_buf:
+                        self.segments.append((kind, self._seg_buf))
+                        self._seg_buf = ""
                     self.mode = "header" if tag == "<|start|>" else "idle"
                 else:
                     cut = _safe_tag_cut(self.buf, MUSE_TAGS)
@@ -304,6 +314,7 @@ class MuseParser:
                     piece = self.buf[:cut]
                     self.buf = self.buf[cut:]
                     out.append((kind, piece))
+                    self._seg_buf += piece
                     if kind == "reasoning":
                         self.reasoning += piece
                     else:
@@ -325,10 +336,16 @@ class MuseParser:
             if self.mode == "thinking":
                 out.append(("reasoning", self.buf))
                 self.reasoning += self.buf
+                self._seg_buf += self.buf
             elif self.mode == "content":
                 out.append(("content", self.buf))
                 self.content += self.buf
+                self._seg_buf += self.buf
             elif self.mode == "tool":
                 self._record_atem(self.buf)
             self.buf = ""
+        if self._seg_buf and self.mode in ("thinking", "content"):
+            kind = "reasoning" if self.mode == "thinking" else "content"
+            self.segments.append((kind, self._seg_buf))
+            self._seg_buf = ""
         return out

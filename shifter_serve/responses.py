@@ -194,9 +194,9 @@ def _convert_input_item(item, messages, to_exposed=None, call_id_to_name=None):
     if itype == "reasoning":
         text = _extract_reasoning_text(item)
         if text:
-            if merge_prev:
-                prev_r = messages[-1].get("reasoning_content") or ""
-                messages[-1]["reasoning_content"] = prev_r + text
+            if (merge_prev and not messages[-1].get("tool_calls")
+                    and not messages[-1].get("content") and not messages[-1].get("reasoning_content")):
+                messages[-1]["reasoning_content"] = text
             else:
                 messages.append({"role": "assistant", "content": [], "reasoning_content": text})
         return
@@ -307,7 +307,7 @@ def _convert_input_item(item, messages, to_exposed=None, call_id_to_name=None):
                     chat_content.append({"refusal": part["refusal"], "type": "refusal"})
                 else:
                     raise ValueError("'type' must be one of 'output_text' or 'refusal'")
-        if merge_prev:
+        if merge_prev and not messages[-1].get("tool_calls"):
             prev = messages[-1]
             if not isinstance(prev.get("content"), list):
                 prev["content"] = []
@@ -419,7 +419,8 @@ def _resolve_output_tool(name, tool_name_map):
     return name, None
 
 
-def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage, tool_name_map=None):
+def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage,
+                             tool_name_map=None, segments=None):
     """Assemble the non-streaming Responses object."""
     calls = calls or []
     incomplete, incomplete_details = _termination(finish)
@@ -430,38 +431,74 @@ def build_responses_response(resp_id, model, created_at, reasoning, content, cal
     reasoning_incomplete = message_incomplete and not content
 
     output = []
-    if reasoning:
-        output.append({
-            "id": _new_id("rs_"),
-            "summary": [],
-            "type": "reasoning",
-            "content": [{"text": reasoning, "type": "reasoning_text"}],
-            "encrypted_content": "",
-            "status": "incomplete" if reasoning_incomplete else "completed",
-        })
-    if content:
-        output.append({
-            "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": content}],
-            "id": _new_id("msg_"),
-            "role": "assistant",
-            "status": "incomplete" if message_incomplete else "completed",
-            "type": "message",
-        })
-    for i, call in enumerate(calls):
-        call_incomplete = incomplete and i + 1 == len(calls)
-        raw = _split_call_id(call["id"])
-        orig_name, namespace = _resolve_output_tool(call["function"]["name"], tool_name_map)
-        fc_item = {
-            "id": "fc_" + raw,
-            "type": "function_call",
-            "status": "incomplete" if call_incomplete else "completed",
-            "arguments": call["function"]["arguments"],
-            "call_id": "call_" + raw,
-            "name": orig_name,
-        }
-        if namespace:
-            fc_item["namespace"] = namespace
-        output.append(fc_item)
+    if segments:
+        last_idx = len(segments) - 1
+        for i, (kind, val) in enumerate(segments):
+            seg_incomplete = incomplete and i == last_idx
+            if kind == "reasoning" and val:
+                output.append({
+                    "id": _new_id("rs_"),
+                    "summary": [],
+                    "type": "reasoning",
+                    "content": [{"text": val, "type": "reasoning_text"}],
+                    "encrypted_content": "",
+                    "status": "incomplete" if seg_incomplete else "completed",
+                })
+            elif kind == "content" and val:
+                output.append({
+                    "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": val}],
+                    "id": _new_id("msg_"),
+                    "role": "assistant",
+                    "status": "incomplete" if seg_incomplete else "completed",
+                    "type": "message",
+                })
+            elif kind == "call":
+                raw = _split_call_id(val["id"])
+                orig_name, namespace = _resolve_output_tool(val["function"]["name"], tool_name_map)
+                fc_item = {
+                    "id": "fc_" + raw,
+                    "type": "function_call",
+                    "status": "incomplete" if seg_incomplete else "completed",
+                    "arguments": val["function"]["arguments"],
+                    "call_id": "call_" + raw,
+                    "name": orig_name,
+                }
+                if namespace:
+                    fc_item["namespace"] = namespace
+                output.append(fc_item)
+    else:
+        if reasoning:
+            output.append({
+                "id": _new_id("rs_"),
+                "summary": [],
+                "type": "reasoning",
+                "content": [{"text": reasoning, "type": "reasoning_text"}],
+                "encrypted_content": "",
+                "status": "incomplete" if reasoning_incomplete else "completed",
+            })
+        if content:
+            output.append({
+                "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": content}],
+                "id": _new_id("msg_"),
+                "role": "assistant",
+                "status": "incomplete" if message_incomplete else "completed",
+                "type": "message",
+            })
+        for i, call in enumerate(calls):
+            call_incomplete = incomplete and i + 1 == len(calls)
+            raw = _split_call_id(call["id"])
+            orig_name, namespace = _resolve_output_tool(call["function"]["name"], tool_name_map)
+            fc_item = {
+                "id": "fc_" + raw,
+                "type": "function_call",
+                "status": "incomplete" if call_incomplete else "completed",
+                "arguments": call["function"]["arguments"],
+                "call_id": "call_" + raw,
+                "name": orig_name,
+            }
+            if namespace:
+                fc_item["namespace"] = namespace
+            output.append(fc_item)
 
     return {
         "completed_at": completed_at,
@@ -492,6 +529,13 @@ class ResponsesStream:
         self.message_id = _new_id("msg_")
         self._reasoning_started = False
         self._content_started = False
+        self._next_index = 0
+        self._reasoning_idx = None
+        self._content_idx = None
+        self._cur_reasoning = ""
+        self._cur_content = ""
+        self._emitted_output = []
+        self._emitted_calls = 0
 
     def start_events(self):
         minimal = {"id": self.resp_id, "object": "response", "status": "in_progress"}
@@ -503,28 +547,105 @@ class ResponsesStream:
     def reasoning_delta(self, piece):
         events = []
         if not self._reasoning_started:
-            events.append({"type": "response.output_item.added", "output_index": 0, "item": {
+            self._reasoning_idx = self._next_index
+            self._next_index += 1
+            events.append({"type": "response.output_item.added", "output_index": self._reasoning_idx, "item": {
                 "id": self.reasoning_id, "summary": [], "type": "reasoning",
                 "content": [], "encrypted_content": "", "status": "in_progress"}})
             self._reasoning_started = True
-        events.append({"type": "response.reasoning_text.delta", "output_index": 0,
+        self._cur_reasoning += piece
+        events.append({"type": "response.reasoning_text.delta", "output_index": self._reasoning_idx,
                        "content_index": 0, "delta": piece, "item_id": self.reasoning_id})
         return events
 
     def content_delta(self, piece):
         events = []
         if not self._content_started:
-            idx = 1 if self._reasoning_started else 0
-            events.append({"type": "response.output_item.added", "output_index": idx, "item": {
+            self._content_idx = self._next_index
+            self._next_index += 1
+            events.append({"type": "response.output_item.added", "output_index": self._content_idx, "item": {
                 "content": [], "id": self.message_id, "role": "assistant",
                 "status": "in_progress", "type": "message"}})
             events.append({"type": "response.content_part.added", "item_id": self.message_id,
-                           "output_index": idx, "content_index": 0,
+                           "output_index": self._content_idx, "content_index": 0,
                            "part": {"type": "output_text", "text": ""}})
             self._content_started = True
+        self._cur_content += piece
         events.append({"type": "response.output_text.delta", "item_id": self.message_id,
-                       "output_index": 1 if self._reasoning_started else 0,
+                       "output_index": self._content_idx,
                        "content_index": 0, "delta": piece})
+        return events
+
+    def _flush_open_items(self, events, reasoning_incomplete=False, message_incomplete=False):
+        if self._reasoning_started:
+            item = {
+                "id": self.reasoning_id, "summary": [], "type": "reasoning",
+                "content": [{"text": self._cur_reasoning, "type": "reasoning_text"}],
+                "encrypted_content": "",
+                "status": "incomplete" if reasoning_incomplete else "completed",
+            }
+            events.append({"type": "response.output_item.done", "output_index": self._reasoning_idx, "item": item})
+            self._emitted_output.append(item)
+            self._reasoning_started = False
+            self._reasoning_idx = None
+            self._cur_reasoning = ""
+            self.reasoning_id = _new_id("rs_")
+        if self._content_started:
+            idx = self._content_idx
+            events.append({"type": "response.output_text.done", "item_id": self.message_id,
+                           "output_index": idx, "content_index": 0, "text": self._cur_content})
+            content_part = {"type": "output_text", "annotations": [], "logprobs": [], "text": self._cur_content}
+            events.append({"type": "response.content_part.done", "item_id": self.message_id,
+                           "output_index": idx, "content_index": 0, "part": content_part})
+            item = {
+                "type": "message",
+                "status": "incomplete" if message_incomplete else "completed",
+                "id": self.message_id,
+                "content": [content_part],
+                "role": "assistant",
+            }
+            events.append({"type": "response.output_item.done", "output_index": idx, "item": item})
+            self._emitted_output.append(item)
+            self._content_started = False
+            self._content_idx = None
+            self._cur_content = ""
+            self.message_id = _new_id("msg_")
+
+    def call_done(self, call, call_incomplete=False):
+        events = []
+        self._flush_open_items(events)
+        raw = _split_call_id(call["id"])
+        item_id = "fc_" + raw
+        idx = self._next_index
+        self._next_index += 1
+        orig_name, namespace = _resolve_output_tool(call["function"]["name"], self.tool_name_map)
+        added_item = {
+            "id": item_id, "arguments": "", "call_id": "call_" + raw,
+            "name": orig_name, "type": "function_call", "status": "in_progress",
+        }
+        if namespace:
+            added_item["namespace"] = namespace
+        events.append({"type": "response.output_item.added", "output_index": idx, "item": added_item})
+        args_str = call["function"]["arguments"]
+        if args_str:
+            events.append({"type": "response.function_call_arguments.delta", "item_id": item_id,
+                           "output_index": idx, "delta": args_str})
+        if not call_incomplete:
+            events.append({"type": "response.function_call_arguments.done", "item_id": item_id,
+                           "output_index": idx, "arguments": args_str})
+        item = {
+            "id": item_id,
+            "type": "function_call",
+            "status": "incomplete" if call_incomplete else "completed",
+            "arguments": args_str,
+            "call_id": "call_" + raw,
+            "name": orig_name,
+        }
+        if namespace:
+            item["namespace"] = namespace
+        events.append({"type": "response.output_item.done", "output_index": idx, "item": item})
+        self._emitted_output.append(item)
+        self._emitted_calls += 1
         return events
 
     def final_events(self, reasoning, content, calls, finish, usage):
@@ -532,6 +653,28 @@ class ResponsesStream:
         incomplete, incomplete_details = _termination(finish)
         status = "incomplete" if incomplete else "completed"
         completed_at = None if incomplete else int(time.time())
+
+        if self._emitted_calls > 0:
+            events = []
+            rem_calls = calls[self._emitted_calls:]
+            msg_inc = incomplete and not rem_calls
+            rsn_inc = msg_inc and not self._content_started
+            self._flush_open_items(events, reasoning_incomplete=rsn_inc, message_incomplete=msg_inc)
+            for i, call in enumerate(rem_calls):
+                events.extend(self.call_done(call, call_incomplete=(incomplete and i + 1 == len(rem_calls))))
+            terminal = "response.incomplete" if incomplete else "response.completed"
+            events.append({"type": terminal, "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "created_at": self.created_at,
+                "completed_at": completed_at,
+                "status": status,
+                "incomplete_details": incomplete_details,
+                "model": self.model,
+                "output": list(self._emitted_output),
+                "usage": _responses_usage(usage),
+            }})
+            return events
 
         message_incomplete = incomplete and not calls
         reasoning_incomplete = message_incomplete and not content

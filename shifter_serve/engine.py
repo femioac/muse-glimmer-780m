@@ -29,10 +29,10 @@ EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
 PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (abort recovery)
-# Fixed slots stay below the parked-conversation slots of PR #23: it takes a
-# pair per conversation plus one spare pair growing up from PIN_SLOTS+8, so
-# +6/+7 here can never collide for any --session-slots N.
-SESSION_BASE_SLOT = PIN_SLOTS + 8  # --session-slots: (KV, split-state) slot pairs of parked conversations
+HISTORY_BASE_SLOT = PIN_SLOTS + 8  # --history-slots: state-only mid-conversation checkpoints
+HISTORY_DEFAULT_SLOTS = 6
+HISTORY_MIN_STRIDE = 4096          # minimum token gap between adjacent history checkpoints
+SESSION_BASE_SLOT = HISTORY_BASE_SLOT
 SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
 SESSION_MIN_FREE_MIB = 256  # emergency floor only: the KV budget (--kv-budget) is what limits parking
 KV_GROW_MARGIN_MIB = 256  # headroom kept free when KV grows, on top of SESSION_MIN_FREE_MIB
@@ -144,7 +144,8 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0,
+                 history_slots=HISTORY_DEFAULT_SLOTS):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -181,6 +182,8 @@ class Engine:
         self.disk_pins = {}   # key -> {"tokens": [...], "kv_path": str, "meta_path": str, "updated": float}
         self.last_cache = "miss"
         self.last_cached_tokens = 0
+        self.total_prompt_tokens = 0
+        self.total_cached_tokens = 0
         self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
         self._progress_ctx = None
         self.lock = threading.Lock()
@@ -190,6 +193,8 @@ class Engine:
         self.fg_waiting = 0
         self.fg_serial = 0           # bumped per foreground request; decode/prefill loops watch it
         self._fg_wait_lock = threading.Lock()
+        self.history_slots = max(0, int(history_slots))
+        self._history_slot_ids = tuple(HISTORY_BASE_SLOT + i for i in range(self.history_slots))
         self.session_slots = max(0, int(session_slots))
         self.session_max_tokens = int(session_max_tokens)
         self.sessions = {}    # slot pair -> {"tokens", "split", "last_used"}: conversations parked on the GPU
@@ -648,7 +653,8 @@ class Engine:
                 self.disk_pins.pop(key, None)
 
     def _session_pair(self, i):
-        return SESSION_BASE_SLOT + 2 * i, SESSION_BASE_SLOT + 2 * i + 1
+        base = HISTORY_BASE_SLOT + self.history_slots
+        return base + 2 * i, base + 2 * i + 1
 
     def _drop_session(self, i):
         self.sessions.pop(i, None)
@@ -720,7 +726,7 @@ class Engine:
         if len(prompt) > n and prompt[:n] == live:
             return  # continues the live conversation
         ckpt_slot, ckpt = max(self.active.items(), key=lambda kv: len(kv[1]), default=(None, None))
-        if ckpt is not None and len(prompt) > len(ckpt) and prompt[:len(ckpt)] == ckpt:
+        if any(s != ACTIVE_SYS_SLOT and len(prompt) > len(t) and prompt[:len(t)] == t for s, t in self.active.items()):
             return  # same conversation, resumed from its own checkpoint
         free = _mem_available_mib()
         if free is not None and free < SESSION_MIN_FREE_MIB:
@@ -904,6 +910,30 @@ class Engine:
             if preempted is not None and preempted():
                 raise Preempted
 
+    def _should_record_history(self, pos, done, base, crosses_image):
+        if not self.history_slots or pos <= done or pos - base < HISTORY_MIN_STRIDE or crosses_image(pos):
+            return False
+        stride = max(HISTORY_MIN_STRIDE, (pos - base) // (self.history_slots * 2))
+        existing = [len(self.active[s]) for s in self._history_slot_ids
+                    if s in self.active and len(self.active[s]) <= done]
+        last = max(existing) if existing else base
+        return pos - last >= stride
+
+    def _choose_history_slot(self, new_pos, base):
+        for s in self._history_slot_ids:
+            if s not in self.active:
+                return s
+        pts = sorted((len(self.active[s]), s) for s in self._history_slot_ids)
+        span = max(1, new_pos - base)
+        best_slot, best_score = pts[0][1], float("inf")
+        for idx, (pos, slot) in enumerate(pts):
+            left = pts[idx - 1][0] if idx > 0 else base
+            right = pts[idx + 1][0] if idx + 1 < len(pts) else new_pos
+            score = (right - left) * (1.0 + (pos - base) / span)
+            if score < best_score:
+                best_score, best_slot = score, slot
+        return best_slot
+
     def prepare(self, prompt, split=None, sys_split=None, query_split=None, preuser_split=None,
                 progress_cb=None, images=None, preempted=None, client_sock=None, client_gone=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
@@ -1033,6 +1063,8 @@ class Engine:
             checkpoints[query_split] = "active_query"
         if done < split <= len(prompt) and split not in checkpoints and not crosses_image(split):
             checkpoints[split] = "active_split"
+        history_base = sys_split or 0
+        record_history_at_split = self._should_record_history(split, done, history_base, crosses_image)
 
         # The live prompt grows into memory that parked copies may hold: keep the total in budget.
         self._make_room(len(prompt), keep=None)
@@ -1082,6 +1114,13 @@ class Engine:
                     if self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
+                if record_history_at_split and pos == split:
+                    hslot = self._choose_history_slot(done, history_base)
+                    self.active.pop(hslot, None)
+                    if self.call(op="snapshot", slot=hslot, kv=False).get("ok"):
+                        toks = list(prompt[:done])
+                        self.active[hslot] = toks
+                        last_ck = (hslot, toks)
 
             if done < len(prompt):
                 self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed,
@@ -1123,6 +1162,8 @@ class Engine:
         if not self.call(op="snapshot", slot=PROMPT_SAVE_SLOT, kv=False).get("ok"):
             self.prompt_snapshot = None
         self.last_cached_tokens = max(0, len(prompt) - fed)
+        self.total_prompt_tokens += len(prompt)
+        self.total_cached_tokens += self.last_cached_tokens
         if self.can_trim:
             # A shorter conversation after a longer one: give the unused KV pages back to the system.
             res = self.call(op="trim_kv", keep=len(prompt))

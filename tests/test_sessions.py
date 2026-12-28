@@ -354,5 +354,28 @@ class WatchdogTest(unittest.TestCase):
         self.assertIsNone(e._busy_since)
 
 
+class HistorySlotsTest(unittest.TestCase):
+    def test_mid_late_divergence_rewinds_to_history_slot(self):
+        w = SimWorker()
+        e = make_engine([w], session_slots=2, history_slots=4)
+        toks = list(SYS)
+        for turn in range(1, 13):
+            toks = toks + [100 + turn] * 4000
+            e.prepare(toks, split=len(toks) - 10, sys_split=len(SYS), query_split=len(toks) - 1000)
+        self.assertEqual(w.corrupt, [])
+        h_used = [s for s in e._history_slot_ids if s in e.active]
+        self.assertEqual(len(h_used), 4)
+        # Diverge at ~75% of 49K (well before query_split at ~48K): should hit a history slot, not sys_split
+        div = len(SYS) + 36000
+        mutated = toks[:div] + [9999] * 2000
+        w.fed = 0
+        e.prepare(mutated, split=len(mutated) - 10, sys_split=len(SYS), query_split=len(mutated) - 500)
+        self.assertEqual(w.seq, mutated)
+        self.assertEqual(w.corrupt, [])
+        self.assertTrue(e.last_cache.startswith("snap@"), e.last_cache)
+        self.assertLess(w.fed, 14000)
+        self.assertEqual(e.sessions, {})  # same conversation, must not wastefully park
+
+
 if __name__ == "__main__":
     unittest.main()

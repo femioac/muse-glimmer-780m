@@ -188,17 +188,11 @@ class TestServerToolsCore(unittest.TestCase):
             ],
             "client_metadata": {"x-codex-turn-metadata": json.dumps({"thread_source": "thread_title"})},
         }
-        model, seen = _make_scripted_model(['{"title":"Hi"}', '{"title":"Hi"}'], reg)
+        model, seen = _make_scripted_model(['{"title":"Hi"}'], reg)
         status, _ = _parse_json_response(_http_post(title_req, model, path="/v1/responses"))
         self.assertEqual(status, 200)
         self.assertIsNone(seen[0].get("tools"))
         self.assertEqual(len(seen[0]["messages"]), 4)
-
-        model.slim_title_prompt = True
-        status2, _ = _parse_json_response(_http_post(title_req, model, path="/v1/responses"))
-        self.assertEqual(status2, 200)
-        self.assertEqual(len(seen[1]["messages"]), 1)
-        self.assertIn("Generate title", seen[1]["messages"][0]["content"][0]["text"])
 
 
 class TestBuiltinPlugins(unittest.TestCase):

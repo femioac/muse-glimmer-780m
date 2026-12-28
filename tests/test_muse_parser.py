@@ -76,6 +76,75 @@ class TestMuseParser(unittest.TestCase):
         self.assertEqual(len(p3.calls), 1)
         self.assertEqual(json.loads(p3.calls[0]["function"]["arguments"]), {"path": "a"})
 
+    def test_multi_segment_responses_roundtrip_matches_muse_template(self):
+        tmpl_path = os.path.join(ROOT, "models", "muse-glimmer", "chat_template.jinja")
+        if not os.path.isfile(tmpl_path):
+            self.skipTest("Muse chat_template.jinja not present")
+        import re
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+        from shifter_serve import responses as responses_api
+        from shifter_serve.prompt import normalize_messages
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        env.filters["tojson"] = lambda v, indent=None, sort_keys=False, separators=None: json.dumps(
+            v, ensure_ascii=False, indent=indent, sort_keys=sort_keys, separators=separators)
+        tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", open(tmpl_path, encoding="utf-8").read())
+        tmpl = env.from_string(tmpl_src)
+
+        generated = (
+            " to=self<|message|>Plan 1<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Running write<|eom|>"
+            '<|start|>assistant to=write<|message|><atem:function_calls>\n'
+            '<atem:invoke name="write">\n<atem:parameter name="path">a.py</atem:parameter>\n'
+            '<atem:parameter name="mode">644</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+            "<|start|>assistant to=self<|message|>Plan 2<|eom|>"
+            '<|start|>assistant to=ns.run<|message|><atem:function_calls>\n'
+            '<atem:invoke name="ns.run">\n<atem:parameter name="args">["x", 1]</atem:parameter>\n'
+            '<atem:parameter name="dry">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>'
+        )
+        p = MuseParser(initial_mode="header", tools=TOOLS)
+        emitter = responses_api.ResponsesStream("resp_1", "muse", 0)
+        stream_events = list(emitter.start_events())
+        emitted = 0
+        for i in range(0, len(generated), 7):
+            for k, v in p.feed(generated[i:i + 7]):
+                stream_events.extend(emitter.reasoning_delta(v) if k == "reasoning" else emitter.content_delta(v))
+            while emitted < len(p.calls):
+                stream_events.extend(emitter.call_done(p.calls[emitted]))
+                emitted += 1
+        for k, v in p.finalize():
+            stream_events.extend(emitter.reasoning_delta(v) if k == "reasoning" else emitter.content_delta(v))
+        while emitted < len(p.calls):
+            stream_events.extend(emitter.call_done(p.calls[emitted]))
+            emitted += 1
+        stream_events.extend(emitter.final_events(p.reasoning, p.content, p.calls, "tool_calls", {}))
+        stream_out = [e["response"]["output"] for e in stream_events if e["type"] == "response.completed"][0]
+        nonstream_out = responses_api.build_responses_response(
+            "resp_1", "muse", 0, p.reasoning, p.content, p.calls, "tool_calls", {}, segments=p.segments
+        )["output"]
+
+        base_input = [{"role": "user", "content": [{"type": "input_text", "text": "do work"}]}]
+        base_prompt = tmpl.render(
+            messages=normalize_messages(responses_api.responses_to_chat({"input": base_input})["messages"]),
+            tools=TOOLS, add_generation_prompt=True, bos_token="<|begin_of_text|>", reasoning_effort="high",
+            current_date="2026-01-01",
+        )
+        expected_prefix = base_prompt + generated
+        for out_items in (stream_out, nonstream_out):
+            next_input = base_input + out_items + [
+                {"type": "function_call_output", "call_id": p.calls[0]["id"], "output": "ok1"},
+                {"type": "function_call_output", "call_id": p.calls[1]["id"], "output": "ok2"},
+            ]
+            chat = responses_api.responses_to_chat({"input": next_input})
+            rerendered = tmpl.render(
+                messages=normalize_messages(chat["messages"]),
+                tools=TOOLS, add_generation_prompt=True, bos_token="<|begin_of_text|>", reasoning_effort="high",
+                current_date="2026-01-01",
+            )
+            self.assertTrue(rerendered.startswith(expected_prefix),
+                            f"prefix diverged!\nexpected:\n{expected_prefix}\ngot:\n{rerendered[:len(expected_prefix)+40]}")
+
 
 class TestMuseVisionHelpers(unittest.TestCase):
     def test_grid_size_multiples_of_28_and_cap(self):

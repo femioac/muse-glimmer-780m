@@ -29,6 +29,7 @@ from .engine import (
     Engine,
     FEED_CHUNK,
     FG_SAVE_SLOT,
+    HISTORY_DEFAULT_SLOTS,
     QWEN_EOS,
     WorkerFailure,
     WorkerInputError,
@@ -77,7 +78,6 @@ class Model:
     is_muse = False
     server_tools = None
     debug_requests = False
-    slim_title_prompt = False
 
     def __init__(self, args):
         g = None
@@ -198,7 +198,8 @@ class Model:
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             history_slots=getattr(args, "history_slots", HISTORY_DEFAULT_SLOTS))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
@@ -1102,12 +1103,17 @@ class Model:
                     newly_prefilled_tokens=fed,
                     background_compaction_tokens=bg_toks,
                 )
+            hit_pct = 100.0 * e.last_cached_tokens / eff_prompt_tokens if eff_prompt_tokens else 0.0
+            tot_p = getattr(e, "total_prompt_tokens", 0)
+            cum_pct = 100.0 * getattr(e, "total_cached_tokens", 0) / tot_p if tot_p else hit_pct
+            cache_hit_str = f", hit {hit_pct:.1f}% (cum {cum_pct:.1f}%)" if not ephemeral else ""
             stats = {"prompt_tokens": eff_prompt_tokens,
                      "original_prompt_tokens": orig_prompt_tokens,
                      "effective_prompt_tokens": eff_prompt_tokens,
                      "cached_tokens": e.last_cached_tokens,
                      "prefilled": fed,
                      "cache": e.last_cache,
+                     "cache_hit_str": cache_hit_str,
                      "completion_tokens": len(out), "prefill_s": t1 - t0,
                      "decode_s": decode_s,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,

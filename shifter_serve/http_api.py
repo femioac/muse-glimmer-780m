@@ -50,16 +50,6 @@ def is_codex_thread_title(body):
     return isinstance(meta, dict) and meta.get("thread_source") == "thread_title"
 
 
-def _slim_codex_title_body(body):
-    msgs = body.get("messages") or []
-    for m in reversed(msgs):
-        if isinstance(m, dict) and m.get("role") == "user":
-            out = dict(body)
-            out["messages"] = [m]
-            return out
-    return body
-
-
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
@@ -471,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
                 "query_split": query_split, "preuser_split": preuser_split,
                 "thinking": prompt.endswith(("<think>\n", "<think>"))}
 
-    def _chat_run(self, ctx, serial, on_delta=None, on_progress=None):
+    def _chat_run(self, ctx, serial, on_delta=None, on_progress=None, on_call=None):
         """Run the generation loop over a context from _chat_prepare.
 
         on_delta: optional callback invoked as on_delta(kind, piece) for each
@@ -499,6 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
                 ip = InklingParser(initial_mode=init_mode)
+            emitted_calls = 0
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
@@ -511,20 +502,30 @@ class Handler(BaseHTTPRequestHandler):
                     for kind, piece in ip.feed(delta):
                         if on_delta is not None and piece:
                             on_delta(kind, piece)
+                    if on_call is not None:
+                        while emitted_calls < len(ip.calls):
+                            on_call(ip.calls[emitted_calls])
+                            emitted_calls += 1
             if finish is None:
                 raise Preempted
             for kind, piece in ip.finalize():
                 if on_delta is not None and piece:
                     on_delta(kind, piece)
+            if on_call is not None:
+                while emitted_calls < len(ip.calls):
+                    on_call(ip.calls[emitted_calls])
+                    emitted_calls += 1
             reasoning = ip.reasoning
             content = ip.content
             calls = ip.calls
             if calls:
                 finish = "tool_calls"
             usage = self._build_usage(m, stats, reasoning)
-            sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+            stats.setdefault("cache_hit_str", "")
+            sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s%(cache_hit_str)s), "
                              "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
             return {"reasoning": reasoning, "content": content, "calls": calls,
+                    "segments": getattr(ip, "segments", None),
                     "finish": finish, "usage": usage, "stats": stats}
         text, in_think, held, sent_content = "", thinking, "", ""
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
@@ -585,7 +586,8 @@ class Handler(BaseHTTPRequestHandler):
                          f"turns={cm['compacted_turns']}/{cm['completed_turns']} masked={cm['masked_tool_outputs']}")
         else:
             comp_note = ""
-        sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+        stats.setdefault("cache_hit_str", "")
+        sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s%(cache_hit_str)s), "
                           "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % stats)
                          + comp_note + "\n")
         if on_delta is not None:
@@ -651,9 +653,9 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def _run_with_server_tools(self, first_ctx, eff_body, registry, server_names, client_tools,
-                               ephemeral, serial, on_delta=None, on_progress=None):
+                               ephemeral, serial, on_delta=None, on_progress=None, on_call=None):
         if registry is None or not server_names:
-            return self._chat_run(first_ctx, serial, on_delta=on_delta, on_progress=on_progress)
+            return self._chat_run(first_ctx, serial, on_delta=on_delta, on_progress=on_progress, on_call=on_call)
         work_messages = list(eff_body.get("messages") or [])
         ctx = first_ctx
         total_usage = None
@@ -705,8 +707,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_locked(self, body, ephemeral, serial=None):
         m = self.model
-        if getattr(m, "slim_title_prompt", False) and is_codex_thread_title(body):
-            body = _slim_codex_title_body(body)
         eff_body, registry, server_names, client_tools = self._prepare_server_tools(body, ephemeral)
         ctx = self._chat_prepare(eff_body, ephemeral)
         stream = bool(body.get("stream"))
@@ -781,8 +781,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses_locked(self, chat_body, resp_body, ephemeral, serial=None):
         m = self.model
-        if getattr(m, "slim_title_prompt", False) and is_codex_thread_title(chat_body):
-            chat_body = _slim_codex_title_body(chat_body)
         tool_hints = responses_api.extract_builtin_tools(resp_body.get("tools"))
         eff_body, registry, server_names, client_tools = self._prepare_server_tools(
             chat_body, ephemeral, tool_hints=tool_hints,
@@ -803,13 +801,18 @@ class Handler(BaseHTTPRequestHandler):
                 for event in (emitter.reasoning_delta(piece) if kind == "reasoning"
                               else emitter.content_delta(piece)):
                     self.sse_resp(event)
+
+            def on_call(call):
+                for event in emitter.call_done(call):
+                    self.sse_resp(event)
         else:
             emitter = None
             on_delta = None
+            on_call = None
 
         result = self._run_with_server_tools(
             ctx, eff_body, registry, server_names, client_tools, ephemeral, serial,
-            on_delta=on_delta,
+            on_delta=on_delta, on_call=on_call,
         )
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
@@ -821,7 +824,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json(200, responses_api.build_responses_response(
                 resp_id, m.name, created_at, reasoning, content, calls, finish, usage,
-                tool_name_map=tool_name_map), extra_headers=ctx_headers)
+                tool_name_map=tool_name_map, segments=result.get("segments")), extra_headers=ctx_headers)
         if not ephemeral:
             msg = {"role": "assistant", "content": content}
             if reasoning:

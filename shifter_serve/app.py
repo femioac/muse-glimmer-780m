@@ -15,7 +15,7 @@ from compaction import (
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
-from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
+from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK, HISTORY_DEFAULT_SLOTS
 from shifter_serve import generation
 from shifter_serve.generation import Model
 from shifter_serve.http_api import Handler
@@ -52,6 +52,9 @@ def main():
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
     ap.add_argument("--reasoning-budget", type=int, default=-1,
                     help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
+    ap.add_argument("--history-slots", type=int, default=HISTORY_DEFAULT_SLOTS,
+                    help=f"State-only mid-conversation checkpoints kept along the live KV prefix for fast "
+                         f"mid-history rewind (default {HISTORY_DEFAULT_SLOTS}; 0: off)")
     ap.add_argument("--session-slots", type=int, default=0,
                     help="Conversations kept parked in GPU snapshots when another one takes over the engine, "
                          "so clients alternating between chats do not prefill them again (default 0: off)")
@@ -126,8 +129,6 @@ def main():
                     help="Default per-tool execution timeout in seconds (default: 30)")
     ap.add_argument("--debug-requests", action="store_true",
                     help="Save incoming agent requests and server tool traces as debug-*.json in --cache-dir")
-    ap.add_argument("--slim-title-prompt", action="store_true",
-                    help="Trim AGENTS.md/permissions context from Codex thread_title requests, keeping only the title prompt")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
@@ -146,7 +147,6 @@ def main():
     tLoad = time.time()
     Handler.model = Model(args)
     Handler.model.debug_requests = args.debug_requests
-    Handler.model.slim_title_prompt = args.slim_title_prompt
     if args.tools_dir:
         allow = {n.strip() for n in args.server_tools.split(",") if n.strip()} or None
         reg = ToolRegistry(
