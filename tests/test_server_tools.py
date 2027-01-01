@@ -251,6 +251,70 @@ class TestBuiltinPlugins(unittest.TestCase):
             self.assertIn("--dry-run", cmd)
             self.assertFalse(mrun.call_args.kwargs["shell"])
 
+    def test_wiki_search_lang_markdown_and_image_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"WIKI_IMAGE_DIR": tmp}
+            reg = ToolRegistry(env=env)
+            loaded = reg.load_file(os.path.join(ROOT, "server_tools", "wiki_search.py"))
+            self.assertEqual(loaded, ["wiki_search"])
+            handler = reg.tools["wiki_search"].handler
+            ctx = ToolContext(env=env)
+
+            with self.assertRaises(ValueError):
+                handler({"query": "test", "lang": "en.evil.com/#"}, ctx)
+            with self.assertRaises(ValueError):
+                handler({"query": "test", "format": "html"}, ctx)
+
+            seen_urls = []
+            api_payload = {
+                "query": {
+                    "pages": [{
+                        "pageid": 42,
+                        "index": 1,
+                        "title": "Python",
+                        "fullurl": "https://zh.wikipedia.org/wiki/Python",
+                        "extract": "Intro text.\n\n== History ==\nCreated in 1991.",
+                        "pageimage": "Python_logo.png",
+                        "thumbnail": {"source": "https://upload.wikimedia.org/wikipedia/commons/Python_logo.png"},
+                    }]
+                }
+            }
+
+            def fake_urlopen(req, timeout=None):
+                seen_urls.append(req.full_url)
+                resp = mock.MagicMock()
+                resp.read.return_value = json.dumps(api_payload).encode()
+                resp.__enter__.return_value = resp
+                return resp
+
+            def fake_open(req, timeout=None):
+                resp = mock.MagicMock()
+                resp.headers = {"Content-Type": "image/png"}
+                resp.read.return_value = b"\x89PNG\r\n\x1a\nfakeimg"
+                resp.__enter__.return_value = resp
+                return resp
+
+            fake_opener = mock.MagicMock()
+            fake_opener.open.side_effect = fake_open
+            fake_addr = [(2, 1, 6, "", ("208.80.154.240", 443))]
+
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                mock.patch("urllib.request.build_opener", return_value=fake_opener),
+                mock.patch("socket.getaddrinfo", return_value=fake_addr),
+            ):
+                out_md = handler({"query": "Python", "lang": "zh", "download_images": True, "max_images": 1}, ctx)
+
+            self.assertTrue(seen_urls[0].startswith("https://zh.wikipedia.org/w/api.php?"))
+            self.assertIn("## 1. [Python](https://zh.wikipedia.org/wiki/Python)", out_md)
+            self.assertIn("### History", out_md)
+            files = os.listdir(tmp)
+            self.assertEqual(len(files), 1)
+            local_img = os.path.join(tmp, files[0])
+            self.assertIn(f"![Python logo.png]({local_img})", out_md)
+            with open(local_img, "rb") as f:
+                self.assertEqual(f.read(), b"\x89PNG\r\n\x1a\nfakeimg")
+
 
 if __name__ == "__main__":
     unittest.main()
